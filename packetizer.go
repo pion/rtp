@@ -10,12 +10,18 @@ type MediaSample struct {
 	Metadata any
 }
 
+type PayloadExtension struct {
+    URI     string
+    Payload []byte
+}
+
 // PayloadFragment contains the fields a payload format supplies for one RTP packet.
 // TimestampOffset is relative to the caller's sample timestamp, in RTP clock ticks.
 type PayloadFragment struct {
-	Payload         []byte
-	Marker          bool
-	TimestampOffset uint32
+    Payload         []byte
+    Marker          bool
+    TimestampOffset uint32
+    Extensions      []PayloadExtension
 }
 
 // Payloader converts a media sample into zero or more RTP payloads. Use one
