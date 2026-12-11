@@ -1,4 +1,4 @@
-module github.com/pion/rtp
+module github.com/pion/rtp/v3
 
 go 1.24.0
 

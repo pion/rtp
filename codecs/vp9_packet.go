@@ -4,8 +4,11 @@
 package codecs
 
 import (
+	"encoding/binary"
+
 	"github.com/pion/randutil"
-	"github.com/pion/rtp/codecs/vp9"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs/vp9"
 )
 
 // Use global random generator to properly seed by crypto grade random.
@@ -24,12 +27,82 @@ type VP9Payloader struct {
 }
 
 const (
-	maxSpatialLayers = 5
-	maxVP9RefPics    = 3
+	maxSpatialLayers  = 5
+	maxVP9RefPics     = 3
+	vp9DescriptorSize = 3 // Flags and a 15-bit picture ID.
 )
 
-// Payload fragments an VP9 packet across one or more byte arrays.
-func (p *VP9Payloader) Payload(mtu uint16, payload []byte) [][]byte {
+// PacketizeTo writes one VP9 picture, marking its last packet.
+func (p *VP9Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	size, err := videoPayloadSize(dst, sample)
+	if err != nil || len(sample.Payload) == 0 {
+		return err
+	}
+
+	dst = dst[:size:size]
+	flags, headerSize, err := p.writePictureHeader(dst, sample.Payload)
+	if err != nil {
+		return err
+	}
+	pictureID := p.nextPictureID()
+	payload := sample.Payload
+	for len(payload) > 0 {
+		dst[0] = flags
+		if len(payload) == len(sample.Payload) {
+			dst[0] |= 0x08 // B
+			if headerSize > vp9DescriptorSize {
+				dst[0] |= 0x02 // V
+			}
+		}
+		binary.BigEndian.PutUint16(dst[1:3], 0x8000|pictureID)
+		n := copy(dst[headerSize:size], payload)
+		payload = payload[n:]
+		if len(payload) == 0 {
+			dst[0] |= 0x04 // E
+		}
+		end := headerSize + n
+		if err := emit(rtp.PayloadFragment{Payload: dst[:end:end], Marker: len(payload) == 0}); err != nil {
+			return err
+		}
+		headerSize = vp9DescriptorSize
+	}
+
+	return nil
+}
+
+// writePictureHeader returns the descriptor flags and first packet header size.
+// Only the first packet of a non-flexible key frame has a scalability structure.
+func (p *VP9Payloader) writePictureHeader(dst, payload []byte) (byte, int, error) {
+	if len(dst) <= vp9DescriptorSize {
+		return 0, 0, errPayloadBudget
+	}
+	if p.FlexibleMode {
+		return 0x90, vp9DescriptorSize, nil // I, F
+	}
+
+	var header vp9.Header
+	if err := header.Unmarshal(payload); err != nil {
+		return 0, 0, err
+	}
+	if header.NonKeyFrame {
+		return 0xc1, vp9DescriptorSize, nil // I, P, Z
+	}
+
+	const size = vp9DescriptorSize + 8
+	if len(dst) <= size {
+		return 0, 0, errPayloadBudget
+	}
+	dst[3] = 0x18 // N_S=0, Y=1, G=1
+	binary.BigEndian.PutUint16(dst[4:6], header.Width())
+	binary.BigEndian.PutUint16(dst[6:8], header.Height())
+	dst[8] = 1    // N_G
+	dst[9] = 0x14 // TID=0, U=1, R=1
+	dst[10] = 1   // P_DIFF
+
+	return 0x81, size, nil // I, Z
+}
+
+func (p *VP9Payloader) nextPictureID() uint16 {
 	if !p.initialized {
 		if p.InitialPictureIDFn == nil {
 			p.InitialPictureIDFn = func() uint16 {
@@ -40,172 +113,10 @@ func (p *VP9Payloader) Payload(mtu uint16, payload []byte) [][]byte {
 		p.initialized = true
 	}
 
-	var payloads [][]byte
-	if p.FlexibleMode {
-		payloads = p.payloadFlexible(mtu, payload)
-	} else {
-		payloads = p.payloadNonFlexible(mtu, payload)
-	}
+	id := p.pictureID
+	p.pictureID = (id + 1) & 0x7fff
 
-	p.pictureID++
-	if p.pictureID >= 0x8000 {
-		p.pictureID = 0
-	}
-
-	return payloads
-}
-
-func (p *VP9Payloader) payloadFlexible(mtu uint16, payload []byte) [][]byte {
-	/*
-	 * Flexible mode (F=1)
-	 *        0 1 2 3 4 5 6 7
-	 *       +-+-+-+-+-+-+-+-+
-	 *       |I|P|L|F|B|E|V|Z| (REQUIRED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  I:   |M| PICTURE ID  | (REQUIRED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  M:   | EXTENDED PID  | (RECOMMENDED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  L:   | TID |U| SID |D| (CONDITIONALLY RECOMMENDED)
-	 *       +-+-+-+-+-+-+-+-+                             -\
-	 *  P,F: | P_DIFF      |N| (CONDITIONALLY REQUIRED)    - up to 3 times
-	 *       +-+-+-+-+-+-+-+-+                             -/
-	 *  V:   | SS            |
-	 *       | ..            |
-	 *       +-+-+-+-+-+-+-+-+
-	 */
-
-	headerSize := 3
-	maxFragmentSize := int(mtu) - headerSize
-	payloadDataRemaining := len(payload)
-	payloadDataIndex := 0
-	var payloads [][]byte
-
-	if minInt(maxFragmentSize, payloadDataRemaining) <= 0 {
-		return [][]byte{}
-	}
-
-	for payloadDataRemaining > 0 {
-		currentFragmentSize := minInt(maxFragmentSize, payloadDataRemaining)
-		out := make([]byte, headerSize+currentFragmentSize)
-
-		out[0] = 0x90 // F=1, I=1
-		if payloadDataIndex == 0 {
-			out[0] |= 0x08 // B=1
-		}
-		if payloadDataRemaining == currentFragmentSize {
-			out[0] |= 0x04 // E=1
-		}
-
-		out[1] = byte(p.pictureID>>8) | 0x80
-		out[2] = byte(p.pictureID) //nolint:gosec
-
-		copy(out[headerSize:], payload[payloadDataIndex:payloadDataIndex+currentFragmentSize])
-		payloads = append(payloads, out)
-
-		payloadDataRemaining -= currentFragmentSize
-		payloadDataIndex += currentFragmentSize
-	}
-
-	return payloads
-}
-
-func (p *VP9Payloader) payloadNonFlexible(mtu uint16, payload []byte) [][]byte { //nolint:cyclop
-	/*
-	 * Non-flexible mode (F=0)
-	 *        0 1 2 3 4 5 6 7
-	 *       +-+-+-+-+-+-+-+-+
-	 *       |I|P|L|F|B|E|V|Z| (REQUIRED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  I:   |M| PICTURE ID  | (RECOMMENDED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  M:   | EXTENDED PID  | (RECOMMENDED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  L:   | TID |U| SID |D| (CONDITIONALLY RECOMMENDED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *       |   TL0PICIDX   | (CONDITIONALLY REQUIRED)
-	 *       +-+-+-+-+-+-+-+-+
-	 *  V:   | SS            |
-	 *       | ..            |
-	 *       +-+-+-+-+-+-+-+-+
-	 */
-
-	var header vp9.Header
-	err := header.Unmarshal(payload)
-	if err != nil {
-		return [][]byte{}
-	}
-
-	payloadDataRemaining := len(payload)
-	payloadDataIndex := 0
-	var payloads [][]byte
-
-	for payloadDataRemaining > 0 {
-		var headerSize int
-		if !header.NonKeyFrame && payloadDataIndex == 0 {
-			headerSize = 3 + 8
-		} else {
-			headerSize = 3
-		}
-
-		maxFragmentSize := int(mtu) - headerSize
-		currentFragmentSize := minInt(maxFragmentSize, payloadDataRemaining)
-		if currentFragmentSize <= 0 {
-			return [][]byte{}
-		}
-
-		out := make([]byte, headerSize+currentFragmentSize)
-
-		out[0] = 0x80 | 0x01 // I=1, Z=1
-
-		if header.NonKeyFrame {
-			out[0] |= 0x40 // P=1
-		}
-		if payloadDataIndex == 0 {
-			out[0] |= 0x08 // B=1
-		}
-		if payloadDataRemaining == currentFragmentSize {
-			out[0] |= 0x04 // E=1
-		}
-
-		out[1] = byte(p.pictureID>>8) | 0x80
-		out[2] = byte(p.pictureID) //nolint:gosec
-		off := 3
-
-		if !header.NonKeyFrame && payloadDataIndex == 0 {
-			out[0] |= 0x02         // V=1
-			out[off] = 0x10 | 0x08 // N_S=0, Y=1, G=1
-			off++
-
-			width := header.Width()
-			out[off] = byte(width >> 8)
-			off++
-			out[off] = byte(width & 0xFF)
-			off++
-
-			height := header.Height()
-			out[off] = byte(height >> 8)
-			off++
-			out[off] = byte(height & 0xFF)
-			off++
-
-			out[off] = 0x01 // N_G=1
-			off++
-
-			out[off] = 1<<4 | 1<<2 // TID=0, U=1, R=1
-			off++
-
-			out[off] = 0x01 // P_DIFF=1
-		}
-
-		copy(out[headerSize:], payload[payloadDataIndex:payloadDataIndex+currentFragmentSize])
-		payloads = append(payloads, out)
-
-		payloadDataRemaining -= currentFragmentSize
-		payloadDataIndex += currentFragmentSize
-	}
-
-	return payloads
+	return id
 }
 
 // VP9Packet represents the VP9 header that is stored in the payload of an RTP Packet.
@@ -524,4 +435,27 @@ func (*VP9Packet) IsPartitionHead(payload []byte) bool {
 	}
 
 	return (payload[0] & 0x08) != 0
+}
+
+// VP9Depacketizer reconstructs individual VP9 frames, including spatial layers
+// that share a picture's RTP timestamp (RFC 9628, section 4.2).
+type VP9Depacketizer struct{ videoFrame }
+
+// Depacketize consumes an ordered VP9 RTP packet.
+func (d *VP9Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	if packet == nil {
+		return errNilPacket
+	}
+	if packet.Padding && len(packet.Payload) == 0 {
+		return nil
+	}
+	var descriptor VP9Packet
+	media, err := descriptor.Unmarshal(packet.Payload)
+	if err != nil {
+		d.Reset()
+
+		return err
+	}
+
+	return d.append(packet.Timestamp, media, descriptor.B, descriptor.E, emit)
 }

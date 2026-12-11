@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"iter"
+
+	"github.com/pion/rtp/v3"
 )
 
 // H264Payloader payloads H264 packets.
@@ -42,172 +45,175 @@ var (
 	annexbNALUStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 )
 
-func emitNalus(nals []byte, emit func([]byte)) {
-	// look for 3-byte NALU start code
-	start := bytes.Index(nals, naluStartCode)
-	offset := 3
+// nalus yields NAL units separated by three- or four-byte Annex B start codes.
+// A buffer without a start code represents one NAL unit.
+func nalus(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		payload := data
+		start := bytes.Index(payload, naluStartCode)
+		if start == -1 {
+			yield(payload)
 
-	if start == -1 {
-		// no start code, emit the whole buffer
-		emit(nals)
-
-		return
-	}
-
-	length := len(nals)
-
-	for start < length {
-		// look for the next NALU start (end of this NALU)
-		end := bytes.Index(nals[start+offset:], naluStartCode)
-		if end == -1 {
-			// no more NALUs, emit the rest of the buffer
-			emit(nals[start+offset:])
-
-			break
+			return
 		}
 
-		// next NALU start
-		nextStart := start + offset + end
+		for {
+			payload = payload[start+len(naluStartCode):]
+			start = bytes.Index(payload, naluStartCode)
+			if start == -1 {
+				yield(payload)
 
-		// check if the next NALU is actually a 4-byte start code
-		endIs4Byte := nals[nextStart-1] == 0
-		if endIs4Byte {
-			nextStart--
-		}
-
-		emit(nals[start+offset : nextStart])
-
-		start = nextStart
-
-		if endIs4Byte {
-			offset = 4
-		} else {
-			offset = 3
+				return
+			}
+			end := start
+			if end > 0 && payload[end-1] == 0 {
+				end--
+			}
+			if !yield(payload[:end]) {
+				return
+			}
 		}
 	}
 }
 
-// Payload fragments a H264 packet across one or more byte arrays.
-func (p *H264Payloader) Payload(mtu uint16, payload []byte) [][]byte { //nolint:cyclop
-	var payloads [][]byte
-	if len(payload) == 0 {
-		return payloads
+// PacketizeTo sends one H.264 access unit, marking its last packet.
+func (p *H264Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	size, err := videoPayloadSize(dst, sample)
+	if err != nil {
+		return err
+	}
+	// With no room for a FU-A, check every NAL unit before emitting or
+	// consuming cached parameter sets.
+	if size <= fuaHeaderSize {
+		probe := *p
+		if err = probe.packetize(dst, sample.Payload, func(rtp.PayloadFragment) error { return nil }); err != nil {
+			return err
+		}
 	}
 
-	emitNalus(payload, func(nalu []byte) {
+	return p.packetize(dst[:size:size], sample.Payload, emit)
+}
+
+func retainH264ParameterSet(nalu []byte, borrowed bool) []byte {
+	if borrowed {
+		return bytes.Clone(nalu)
+	}
+
+	return nalu
+}
+
+func (p *H264Payloader) packetize(dst, payload []byte, emit func(rtp.PayloadFragment) error) error {
+	writer := videoWriter{dst: dst, emit: emit}
+
+	// An access unit often contains both parameter sets and a slice. Borrow
+	// them until the slice consumes them, and copy only what remains pending.
+	var borrowedSPS, borrowedPPS bool
+	defer func() {
+		p.spsNalu = retainH264ParameterSet(p.spsNalu, borrowedSPS)
+		p.ppsNalu = retainH264ParameterSet(p.ppsNalu, borrowedPPS)
+	}()
+
+	for nalu := range nalus(payload) {
 		if len(nalu) == 0 {
-			return
+			continue
 		}
-
-		naluType := nalu[0] & naluTypeBitmask
-		naluRefIdc := nalu[0] & naluRefIdcBitmask
-
-		switch {
-		case naluType == audNALUType || naluType == fillerNALUType:
-			return
-		case naluType == spsNALUType:
+		switch nalu[0] & naluTypeBitmask {
+		case audNALUType, fillerNALUType:
+			continue
+		case spsNALUType:
 			if !p.DisableStapA {
-				p.spsNalu = nalu
+				p.spsNalu, borrowedSPS = nalu, true
 
-				return
+				continue
 			}
-		case naluType == ppsNALUType:
+		case ppsNALUType:
 			if !p.DisableStapA {
-				p.ppsNalu = nalu
+				p.ppsNalu, borrowedPPS = nalu, true
 
-				return
+				continue
 			}
-		case !p.DisableStapA && p.spsNalu != nil && p.ppsNalu != nil:
-			// Pack current NALU with SPS and PPS as STAP-A
-			spsLen := make([]byte, 2)
-			binary.BigEndian.PutUint16(spsLen, uint16(len(p.spsNalu))) // nolint: gosec // G115
+		}
 
-			ppsLen := make([]byte, 2)
-			binary.BigEndian.PutUint16(ppsLen, uint16(len(p.ppsNalu))) // nolint: gosec // G115
+		if err := p.writeParameterSets(&writer); err != nil {
+			return err
+		}
+		if err := writeH264NALU(&writer, nalu); err != nil {
+			return err
+		}
+	}
 
-			stapANalu := []byte{outputStapAHeader}
-			stapANalu = append(stapANalu, spsLen...)
-			stapANalu = append(stapANalu, p.spsNalu...)
-			stapANalu = append(stapANalu, ppsLen...)
-			stapANalu = append(stapANalu, p.ppsNalu...)
-			if len(stapANalu) <= int(mtu) {
-				out := make([]byte, len(stapANalu))
-				copy(out, stapANalu)
-				payloads = append(payloads, out)
+	return writer.finish()
+}
+
+func (p *H264Payloader) writeParameterSets(writer *videoWriter) error {
+	payloadSize := len(p.spsNalu) + len(p.ppsNalu)
+	if p.DisableStapA || payloadSize == 0 {
+		return nil
+	}
+
+	sets := [2][]byte{p.spsNalu, p.ppsNalu}
+	size := stapaHeaderSize + 2*stapaNALULengthSize + payloadSize
+	if p.spsNalu != nil && p.ppsNalu != nil && size <= len(writer.dst) {
+		stap, err := writer.next(size)
+		if err != nil {
+			return err
+		}
+		stap[0] = outputStapAHeader
+		stap = stap[:stapaHeaderSize]
+		for _, parameterSet := range sets {
+			stap = binary.BigEndian.AppendUint16(stap, uint16(len(parameterSet))) //nolint:gosec // Fits in dst.
+			stap = append(stap, parameterSet...)
+		}
+	} else {
+		for _, parameterSet := range sets {
+			if err := writeH264NALU(writer, parameterSet); err != nil {
+				return err
 			}
-
-			p.spsNalu = nil
-			p.ppsNalu = nil
 		}
+	}
+	p.spsNalu, p.ppsNalu = nil, nil
 
-		// Single NALU
-		if len(nalu) <= int(mtu) {
-			out := make([]byte, len(nalu))
-			copy(out, nalu)
-			payloads = append(payloads, out)
+	return nil
+}
 
-			return
+func writeH264NALU(writer *videoWriter, nalu []byte) error {
+	if len(nalu) == 0 {
+		return nil
+	}
+	if len(nalu) <= len(writer.dst) {
+		out, err := writer.next(len(nalu))
+		if err != nil {
+			return err
 		}
+		copy(out, nalu)
 
-		// FU-A
-		maxFragmentSize := int(mtu) - fuaHeaderSize
+		return nil
+	}
 
-		// The FU payload consists of fragments of the payload of the fragmented
-		// NAL unit so that if the fragmentation unit payloads of consecutive
-		// FUs are sequentially concatenated, the payload of the fragmented NAL
-		// unit can be reconstructed.  The NAL unit type octet of the fragmented
-		// NAL unit is not included as such in the fragmentation unit payload,
-		// 	but rather the information of the NAL unit type octet of the
-		// fragmented NAL unit is conveyed in the F and NRI fields of the FU
-		// indicator octet of the fragmentation unit and in the type field of
-		// the FU header.  An FU payload MAY have any number of octets and MAY
-		// be empty.
-
-		// According to the RFC, the first octet is skipped due to redundant information
-		naluIndex := 1
-		naluLength := len(nalu) - naluIndex
-		naluRemaining := naluLength
-
-		if minInt(maxFragmentSize, naluRemaining) <= 0 {
-			return
+	// FU-A replaces the NAL header with a FU indicator and a FU header.
+	maxFragmentSize := len(writer.dst) - fuaHeaderSize
+	if maxFragmentSize <= 0 {
+		return errPayloadBudget
+	}
+	for offset := 1; offset < len(nalu); {
+		size := min(maxFragmentSize, len(nalu)-offset)
+		out, err := writer.next(fuaHeaderSize + size)
+		if err != nil {
+			return err
 		}
-
-		for naluRemaining > 0 {
-			currentFragmentSize := minInt(maxFragmentSize, naluRemaining)
-			out := make([]byte, fuaHeaderSize+currentFragmentSize)
-
-			// +---------------+
-			// |0|1|2|3|4|5|6|7|
-			// +-+-+-+-+-+-+-+-+
-			// |F|NRI|  Type   |
-			// +---------------+
-			out[0] = fuaNALUType
-			out[0] |= naluRefIdc
-
-			// +---------------+
-			// |0|1|2|3|4|5|6|7|
-			// +-+-+-+-+-+-+-+-+
-			// |S|E|R|  Type   |
-			// +---------------+
-
-			out[1] = naluType
-			if naluRemaining == naluLength {
-				// Set start bit
-				out[1] |= 1 << 7
-			} else if naluRemaining-currentFragmentSize == 0 {
-				// Set end bit
-				out[1] |= 1 << 6
-			}
-
-			copy(out[fuaHeaderSize:], nalu[naluIndex:naluIndex+currentFragmentSize])
-			payloads = append(payloads, out)
-
-			naluRemaining -= currentFragmentSize
-			naluIndex += currentFragmentSize
+		out[0] = fuaNALUType | (nalu[0] & naluRefIdcBitmask)
+		out[1] = nalu[0] & naluTypeBitmask
+		if offset == 1 {
+			out[1] |= fuStartBitmask
 		}
-	})
+		if offset+size == len(nalu) {
+			out[1] |= fuEndBitmask
+		}
+		copy(out[fuaHeaderSize:], nalu[offset:offset+size])
+		offset += size
+	}
 
-	return payloads
+	return nil
 }
 
 // H264Packet represents the H264 header that is stored in the payload of an RTP Packet.
@@ -337,4 +343,38 @@ func (*H264Packet) IsPartitionHead(payload []byte) bool {
 	}
 
 	return true
+}
+
+// H264Depacketizer reconstructs H.264 access units. IsAVC selects length-prefixed
+// NAL units. The zero value produces Annex B.
+type H264Depacketizer struct {
+	IsAVC bool
+
+	unit   accessUnit
+	parser H264Packet
+}
+
+// Depacketize consumes an ordered RTP packet and emits complete H.264 access units.
+func (d *H264Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	return d.unit.push(packet, d, emit)
+}
+
+func (d *H264Depacketizer) decodeFragment(payload []byte) ([]byte, bool, error) {
+	if len(payload) >= fuaHeaderSize && payload[0]&naluTypeBitmask == fuaNALUType {
+		if payload[1]&fuStartBitmask != 0 {
+			d.parser.fuaBuffer = nil
+		} else if d.parser.fuaBuffer == nil {
+			return nil, false, errExpectFragmentationStartUnit
+		}
+	}
+	d.parser.IsAVC = d.IsAVC
+	media, err := d.parser.parseBody(payload)
+
+	return media, d.parser.fuaBuffer != nil, err
+}
+
+// Reset discards incomplete H.264 access units and FU-A fragments.
+func (d *H264Depacketizer) Reset() {
+	d.unit = accessUnit{}
+	d.parser.fuaBuffer = nil
 }

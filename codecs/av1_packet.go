@@ -4,7 +4,10 @@
 package codecs
 
 import (
-	"github.com/pion/rtp/codecs/av1/obu"
+	"encoding/binary"
+
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs/av1/obu"
 )
 
 const (
@@ -21,236 +24,216 @@ const (
 	av1NBitshift = 3
 )
 
+// AV1Metadata can be supplied as rtp.MediaSample.Metadata for one AV1 temporal
+// unit. NewCodedVideoSequence sets N on the first packet as specified in the
+// AV1 RTP payload format, section 4.4. Without metadata the payloader retains
+// its sequence-header OBU detection.
+type AV1Metadata struct {
+	NewCodedVideoSequence bool
+}
+
 // AV1Payloader payloads AV1 packets.
 type AV1Payloader struct{}
 
-// Payload implements AV1 RTP payloader.
-// Reads from a open_bitstream_unit (OBU) framing stream as defined in
-// 5.3. https://aomediacodec.github.io/av1-spec/av1-spec.pdf#page=39
-// Returns AV1 RTP packets https://aomediacodec.github.io/av1-rtp-spec/
-// The payload is fragmented into multiple packets, each packet is a valid AV1 RTP payload.
-// nolint:cyclop,gocognit
-func (p *AV1Payloader) Payload(mtu uint16, payload []byte) (payloads [][]byte) {
-	// 2 is the minimum MTU for AV1 (aggregate header + 1 byte)
-	if mtu <= 1 || len(payload) == 0 {
-		return payloads
+// PacketizeTo reads one temporal unit in AV1 low-overhead bitstream format.
+// It writes successive RTP payloads to dst, marking the last packet.
+func (p *AV1Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	metadata, ok := sample.Metadata.(AV1Metadata)
+	if sample.Metadata != nil && !ok {
+		return errAV1Metadata
 	}
-
-	// We maximize the use of the W field in the AV1 aggregation header
-	// to minimize the need for explicit length fields for each OBU.
-	// To achieve this, we temporarily hold the OBU payload before adding it to a packet.
-	// Since we can't determine in advance whether the next OBU should be included in the same packet
-	// or start a new one, we also can't know ahead of time if an OBU is the last in the current packet.
-	var currentOBUPayload []byte
-	var currentPacketOBUHeader *obu.ExtensionHeader
-	obusInPacket := 0
-	newSequence := false
-	startWithNewPacket := false
-
-	for offset := 0; offset < len(payload); {
-		obuHeader, err := obu.ParseOBUHeader(payload[offset:])
+	// An aggregation header and at least one byte of OBU data must fit.
+	if len(dst) < 2 && len(sample.Payload) > 0 {
+		return errPayloadBudget
+	}
+	// Check the entire temporal unit before exposing any fragments to emit.
+	for payload := sample.Payload; len(payload) > 0; {
+		_, rest, err := readAV1OBU(payload)
 		if err != nil {
-			break
+			return err
 		}
-
-		offset += obuHeader.Size()
-		//  if ( obu_has_size_field ) {
-		//    obu_size leb128()
-		//  } else {
-		//    obu_size = sz - 1 - obu_extension_flag
-		//  }
-		var obuSize int
-		if obuHeader.HasSizeField {
-			obuSizeValue, n, err := obu.ReadLeb128(payload[offset:])
-			if err != nil {
-				break
-			}
-
-			offset += int(n)            //nolint:gosec // G115, leb128 size is a signle digit
-			obuSize = int(obuSizeValue) //nolint:gosec // G115, Leb128 is capped at 4 bytes
-		} else {
-			obuSize = len(payload) - offset
-		}
-
-		if obuSize > len(payload)-offset {
-			break
-		}
-
-		// padding carries no media and causes chromium to stall.
-		if obuHeader.Type == obu.OBUPadding {
-			offset += obuSize
-
-			continue
-		}
-
-		// Each RTP packet MUST NOT contain OBUs that belong to different temporal units.
-		// If a sequence header OBU is present in an RTP packet, then it SHOULD be the first OBU in the packet.
-		// https://aomediacodec.github.io/av1-rtp-spec/#5-packetization-rules
-		needNewPacket := obuHeader.Type == obu.OBUTemporalDelimiter || obuHeader.Type == obu.OBUSequenceHeader
-		// If more than one OBU contained in an RTP packet has an OBU extension header,
-		// then the values of the temporal_id and spatial_id MUST be the same in all such OBUs in the RTP packet.
-		if !needNewPacket && obuHeader.ExtensionHeader != nil && currentPacketOBUHeader != nil {
-			needNewPacket = obuHeader.ExtensionHeader.SpatialID != currentPacketOBUHeader.SpatialID ||
-				obuHeader.ExtensionHeader.TemporalID != currentPacketOBUHeader.TemporalID
-		}
-
-		if obuHeader.ExtensionHeader != nil {
-			currentPacketOBUHeader = obuHeader.ExtensionHeader
-		}
-
-		if len(currentOBUPayload) > 0 {
-			payloads, obusInPacket = p.appendOBUPayload(
-				payloads,
-				currentOBUPayload,
-				newSequence,
-				needNewPacket,
-				startWithNewPacket,
-				int(mtu),
-				obusInPacket,
-			)
-			currentOBUPayload = nil
-			startWithNewPacket = needNewPacket
-
-			if needNewPacket {
-				newSequence = false
-				currentPacketOBUHeader = nil
-			}
-		}
-
-		// The temporal delimiter OBU, if present, SHOULD be removed when transmitting,
-		// and MUST be ignored by receivers. Tile list OBUs are not supported.
-		// They SHOULD be removed when transmitted, and MUST be ignored by receivers.
-		// https://aomediacodec.github.io/av1-rtp-spec/#5-packetization-rules
-		if obuHeader.Type == obu.OBUTileList || obuHeader.Type == obu.OBUTemporalDelimiter {
-			offset += obuSize
-
-			continue
-		}
-
-		currentOBUPayload = make([]byte, obuSize+obuHeader.Size())
-		// The AV1 specification allows OBUs to have an optional size field called obu_size
-		// (also leb128 encoded), signaled by the obu_has_size_field flag in the OBU header.
-		// To minimize overhead, the obu_has_size_field flag SHOULD be set to zero in all OBUs.
-		// https://aomediacodec.github.io/av1-rtp-spec/#45-payload-structure
-		obuHeader.HasSizeField = false
-		copy(currentOBUPayload, obuHeader.Marshal())
-		//nolint:gosec // G115 we validate the size of the payload
-		copy(currentOBUPayload[obuHeader.Size():], payload[offset:offset+obuSize])
-		offset += obuSize
-		newSequence = obuHeader.Type == obu.OBUSequenceHeader
+		payload = rest
 	}
 
-	if len(currentOBUPayload) > 0 {
-		payloads, _ = p.appendOBUPayload(
-			payloads,
-			currentOBUPayload,
-			newSequence,
-			true,
-			startWithNewPacket,
-			int(mtu),
-			obusInPacket,
-		)
+	w := av1PacketWriter{
+		videoWriter: videoWriter{dst: dst, emit: emit},
+		metadata:    metadata,
+		hasMetadata: ok,
 	}
 
-	return payloads
+	return p.writeOBUs(&w, sample.Payload)
 }
 
-//nolint:cyclop
-func (p *AV1Payloader) appendOBUPayload(
-	payloads [][]byte,
-	obuPayload []byte,
-	isNewVideoSequence, isLast, startWithNewPacket bool,
-	mtu, currentOBUCount int,
-) ([][]byte, int) {
-	currentPayload := len(payloads) - 1
-	freeSpace := 0
-	if currentPayload >= 0 {
-		freeSpace = mtu - len(payloads[currentPayload])
+// Keep the header separate to omit the size field without copying the OBU body.
+type av1OBU struct {
+	header     [2]byte
+	headerSize int
+	payload    []byte
+}
+
+func (o av1OBU) kind() obu.Type {
+	return obu.Type((o.header[0] >> 3) & 0x0f)
+}
+
+// readAV1OBU reads one low-overhead bitstream OBU from nonempty data.
+func readAV1OBU(data []byte) (av1OBU, []byte, error) {
+	if data[0]&0x80 != 0 {
+		return av1OBU{}, nil, obu.ErrInvalidOBUHeader
+	}
+	element := av1OBU{headerSize: 1}
+	if data[0]&0x04 != 0 {
+		if len(data) < 2 {
+			return av1OBU{}, nil, obu.ErrShortHeader
+		}
+		element.headerSize++
+	}
+	copy(element.header[:], data[:element.headerSize])
+	data = data[element.headerSize:]
+	if element.header[0]&0x02 == 0 {
+		element.payload = data
+
+		return element, nil, nil
 	}
 
-	if currentPayload < 0 || freeSpace <= 0 || startWithNewPacket {
-		payload := make([]byte, 1, mtu)
-		if isNewVideoSequence {
-			payload[0] |= 1 << av1NBitshift
+	// AV1 limits leb128() to eight bytes.
+	size, n := binary.Uvarint(data)
+	if n <= 0 || n > 8 {
+		return av1OBU{}, nil, obu.ErrFailedToReadLEB128
+	}
+	data = data[n:]
+	if size > uint64(len(data)) {
+		return av1OBU{}, nil, errShortPacket
+	}
+	element.header[0] &^= 0x02 // Clear obu_has_size_field for RTP.
+	element.payload = data[:size]
+
+	return element, data[size:], nil
+}
+
+type av1PacketWriter struct {
+	videoWriter
+	metadata    AV1Metadata
+	hasMetadata bool
+	elements    int
+}
+
+func (p *AV1Payloader) writeOBUs(writer *av1PacketWriter, payload []byte) error { //nolint:cyclop
+	// Keep one OBU pending so the final element of a packet can omit its length.
+	var pending av1OBU
+	startPacket, boundary := false, false
+	layer := -1
+	for len(payload) > 0 {
+		element, rest, err := readAV1OBU(payload)
+		if err != nil {
+			return err
+		}
+		payload = rest
+		kind := element.kind()
+		if kind == obu.OBUPadding || kind == obu.OBUTileList {
+			continue
+		}
+		if kind == obu.OBUTemporalDelimiter || kind == obu.OBUSequenceHeader {
+			boundary = true
+		}
+		if kind == obu.OBUTemporalDelimiter {
+			continue
 		}
 
-		payloads = append(payloads, payload)
-		currentPayload = len(payloads) - 1
-		// MTU - aggregation header
-		freeSpace = mtu - 1
-		currentOBUCount = 0
-	}
-
-	remaining := len(obuPayload)
-	// How much to write to the current packet.
-	toWrite := min(remaining, freeSpace)
-
-	// W: two bit field that describes the number of OBU elements in the packet.
-	// This field MUST be set equal to 0 or equal to the number of OBU elements contained in the packet.
-	// If set to 0, each OBU element MUST be preceded by a length field. If not set to 0 (i.e., W = 1, 2 or 3)
-	// the last OBU element MUST NOT be preceded by a length field.
-	// https://aomediacodec.github.io/av1-rtp-spec/#44-av1-aggregation-header
-	shouldUseWField := (isLast || toWrite >= freeSpace) && currentOBUCount < 3
-	switch {
-	case shouldUseWField:
-		payloads[currentPayload][0] |= byte((currentOBUCount+1)<<av1WBitshift) & av1WMask
-		payloads[currentPayload] = append(payloads[currentPayload], obuPayload[:toWrite]...)
-		currentOBUCount = 0
-	case freeSpace >= 2:
-		// 2 bytes is the minimum size for OBUs with length field.
-		// [1 byte for the length field] [1 byte for the OBU]
-		//nolint:gosec // G115 false positive
-		toWrite = p.computeWriteSize(toWrite, freeSpace)
-		lengthField := obu.WriteToLeb128(uint(toWrite)) //nolint:gosec // G115 false positive
-		payloads[currentPayload] = append(payloads[currentPayload], lengthField...)
-		payloads[currentPayload] = append(payloads[currentPayload], obuPayload[:toWrite]...)
-		currentOBUCount++
-	default:
-		// If we can't fit any more OBUs in the current packet (only 1 byte left and W=0)
-		toWrite = 0
-	}
-
-	obuPayload = obuPayload[toWrite:]
-	remaining -= toWrite
-
-	// Handle fragments.
-	for remaining > 0 {
-		// New packet with empty aggregation header.
-		payload := make([]byte, 1, mtu)
-		payloads = append(payloads, payload)
-		currentPayload++
-
-		// Append the Y bit to the previous packet. And Z bit to the current packet.
-		// If we wrote some bytes to the previous packet.
-		// Handles an edge case where the previous packet has only one byte remaining,
-		// while the W field is not used. This results in insufficient space
-		// for a one-byte length field and a one-byte OBU.
-		// So we don't write anything to the initial packet.
-		if toWrite != 0 {
-			payloads[currentPayload-1][0] |= av1YMask
-			payloads[currentPayload][0] |= av1ZMask
+		// All extension headers in an RTP packet must have the same
+		// temporal_id and spatial_id (AV1 RTP payload format, section 5).
+		hasExtension := element.headerSize == 2
+		nextLayer := int(element.header[1] >> 3)
+		if hasExtension && layer >= 0 && layer != nextLayer {
+			boundary = true
 		}
-
-		toWrite = min(remaining,
-			// MTU - aggregation header
-			mtu-1)
-
-		// Last OBU in the current packet, Or this whole packet is a fragment.
-		if isLast || remaining >= mtu-1 {
-			payloads[currentPayload][0] |= 1 << av1WBitshift
-		} else {
-			toWrite = p.computeWriteSize(toWrite, mtu-1)
-			lengthField := obu.WriteToLeb128(uint(toWrite)) //nolint:gosec // G115 false positive
-			payloads[currentPayload] = append(payloads[currentPayload], lengthField...)
+		if pending.headerSize != 0 {
+			if err := p.appendOBU(writer, pending, startPacket, boundary); err != nil {
+				return err
+			}
 		}
-
-		payloads[currentPayload] = append(payloads[currentPayload], obuPayload[:toWrite]...)
-		obuPayload = obuPayload[toWrite:]
-		remaining -= toWrite
-		currentOBUCount = 1
+		if boundary {
+			layer = -1
+		}
+		if hasExtension {
+			layer = nextLayer
+		}
+		pending, startPacket, boundary = element, boundary, false
+	}
+	if pending.headerSize != 0 {
+		if err := p.appendOBU(writer, pending, startPacket, true); err != nil {
+			return err
+		}
 	}
 
-	return payloads, currentOBUCount
+	return writer.finish()
+}
+
+func (w *av1PacketWriter) startPacket(sequence, continuation bool) error {
+	if w.hasMetadata {
+		sequence = w.n == 0 && w.metadata.NewCodedVideoSequence
+	}
+	header, err := w.next(1)
+	if err != nil {
+		return err
+	}
+	w.elements = 0
+	header[0] = 0
+	if sequence {
+		header[0] |= av1NMask
+	}
+	if continuation {
+		header[0] |= av1ZMask
+	}
+
+	return nil
+}
+
+func (p *AV1Payloader) appendOBU(writer *av1PacketWriter, element av1OBU, startPacket, last bool) error {
+	if writer.n == 0 || writer.n == len(writer.dst) || startPacket {
+		if err := writer.startPacket(element.kind() == obu.OBUSequenceHeader, false); err != nil {
+			return err
+		}
+	}
+
+	header, body := element.header[:element.headerSize], element.payload
+	for {
+		size := len(header) + len(body)
+		n := p.writeElementLength(writer, size, last)
+		dst := writer.dst[writer.n : writer.n+n]
+		copied := copy(dst, header)
+		copy(dst[copied:], body)
+		writer.n += n
+		writer.elements++
+		if n == size {
+			return nil
+		}
+		header, body = header[copied:], body[n-copied:]
+		if n > 0 {
+			writer.dst[0] |= av1YMask
+		}
+		if err := writer.startPacket(false, n > 0); err != nil {
+			return err
+		}
+	}
+}
+
+// writeElementLength encodes the length and returns how much of this OBU fits.
+func (p *AV1Payloader) writeElementLength(writer *av1PacketWriter, size int, last bool) int {
+	free := len(writer.dst) - writer.n
+	if (last || size >= free) && writer.elements < 3 {
+		// W counts up to three elements, omitting the last length field.
+		writer.dst[0] |= byte((writer.elements+1)&0x03) << av1WBitshift
+
+		return min(size, free)
+	}
+	// The length field and the first byte must fit together.
+	if free < 2 {
+		return 0
+	}
+	n := p.computeWriteSize(min(size, free), free)
+	writer.n += binary.PutUvarint(writer.dst[writer.n:], uint64(n)) //nolint:gosec // n is a nonnegative fragment length.
+
+	return n
 }
 
 // Measure the maximum write size for a payload with leb128 encoding added.

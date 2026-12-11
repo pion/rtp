@@ -4,9 +4,14 @@
 package codecs
 
 import (
+	"bytes"
+	"io"
+	"slices"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCommon_Min(t *testing.T) {
@@ -241,4 +246,64 @@ func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 
 		assert.Equal(t, 0.0, allocs)
 	}
+}
+
+func mediaPacket(timestamp uint32, marker bool, payload ...byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Timestamp: timestamp, Marker: marker}, Payload: payload}
+}
+
+func collectUnits(units *[]rtp.MediaUnit) func(rtp.MediaUnit) error {
+	return func(unit rtp.MediaUnit) error {
+		unit.Payload = slices.Clone(unit.Payload)
+		*units = append(*units, unit)
+
+		return nil
+	}
+}
+
+func testRetainedNALFragments(t *testing.T, decoder rtp.Depacketizer, header, nalu []byte) {
+	t.Helper()
+
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	pkt := mediaPacket(90, false, header...)
+	pkt.Payload = append(pkt.Payload, 0x81, 1)
+	require.NoError(t, decoder.Depacketize(pkt, emit))
+	pkt.Payload[2], pkt.Payload[3] = 0x41, 2
+	pkt.Marker = true
+	require.NoError(t, decoder.Depacketize(pkt, emit))
+	require.Equal(t, []rtp.MediaUnit{{
+		Payload: append([]byte{0, 0, 0, 1}, append(nalu, 1, 2)...), Timestamp: 90,
+	}}, units)
+}
+
+type fragmentCollector struct {
+	fragments []rtp.PayloadFragment
+	failOn    int
+}
+
+func (c *fragmentCollector) emit(fragment rtp.PayloadFragment) error {
+	if c.failOn == len(c.fragments)+1 {
+		return io.ErrClosedPipe
+	}
+	fragment.Payload = bytes.Clone(fragment.Payload)
+	c.fragments = append(c.fragments, fragment)
+
+	return nil
+}
+
+// packetizePayloads saves the emitted bytes for comparisons with test vectors.
+func packetizePayloads(tb testing.TB, payloader rtp.Payloader, mtu int, payload []byte) [][]byte {
+	tb.Helper()
+
+	var payloads [][]byte
+	sample := rtp.MediaSample{Payload: payload}
+	err := payloader.PacketizeTo(make([]byte, mtu), sample, func(fragment rtp.PayloadFragment) error {
+		payloads = append(payloads, bytes.Clone(fragment.Payload))
+
+		return nil
+	})
+	require.NoError(tb, err)
+
+	return payloads
 }

@@ -1,59 +1,48 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package codecs //nolint:dupl
+package codecs
 
 import (
 	"bytes"
-	"crypto/rand"
-	"math"
+	"io"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/pion/rtp/v3"
+	"github.com/stretchr/testify/require"
 )
 
 func TestG711Payloader(t *testing.T) {
-	payloader := G711Payloader{}
+	testAudioOctetPacketization(t, &G711Payloader{})
+}
 
-	const (
-		testlen = 10000
-		testmtu = 1500
-	)
+func testAudioOctetPacketization(t *testing.T, payloader rtp.Payloader) {
+	t.Helper()
 
-	// generate random 8-bit g722 samples
-	samples := make([]byte, testlen)
-	_, err := rand.Read(samples)
-	assert.NoError(t, err)
+	input := bytes.Repeat([]byte{0, 1, 2, 3, 4, 5, 6, 7}, 1250)
+	sample := rtp.MediaSample{Payload: bytes.Clone(input), Metadata: AudioMetadata{TalkspurtStart: true}}
+	dst := make([]byte, 1500)
+	offset := 0
+	err := payloader.PacketizeTo(dst, sample, func(fragment rtp.PayloadFragment) error {
+		end := min(offset+len(dst), len(input))
+		require.Equal(t, input[offset:end], fragment.Payload)
+		require.Equal(t, offset == 0, fragment.Marker)
+		require.Equal(t, offset, int(fragment.TimestampOffset))
+		require.Same(t, &dst[0], &fragment.Payload[0])
+		require.Equal(t, len(fragment.Payload), cap(fragment.Payload))
+		offset = end
 
-	// make a copy, for payloader input
-	samplesIn := make([]byte, testlen)
-	copy(samplesIn, samples)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, len(input), offset)
+	require.Equal(t, input, sample.Payload)
 
-	// split our samples into payloads
-	payloads := payloader.Payload(testmtu, samplesIn)
-
-	outcnt := int(math.Ceil(float64(testlen) / testmtu))
-	assert.Len(t, payloads, outcnt)
-	assert.Equal(t, samplesIn, samples, "Modified input samples")
-
-	samplesOut := bytes.Join(payloads, []byte{})
-	assert.Equal(t, samplesIn, samplesOut)
-
-	payload := []byte{0x90, 0x90, 0x90}
-
-	// 0 MTU, small payload
-	res := payloader.Payload(0, payload)
-	assert.Len(t, res, 0, "Generated payload should be empty")
-
-	// Positive MTU, small payload
-	res = payloader.Payload(1, payload)
-	assert.Len(t, res, len(payload), "Generated payload should be the same size as original payload size")
-
-	// Positive MTU, small payload
-	res = payloader.Payload(uint16(len(payload)-1), payload) // nolint: gosec // G115
-	assert.Len(t, res, len(payload)-1, "Generated payload should be the same smaller than original payload size")
-
-	// Positive MTU, small payload
-	res = payloader.Payload(10, payload)
-	assert.Len(t, res, 1, "Generated payload should be the 1")
+	sample.Payload = []byte{1, 2, 3}
+	var collector fragmentCollector
+	require.ErrorIs(t, payloader.PacketizeTo(dst[:0], sample, collector.emit), io.ErrShortBuffer)
+	require.Empty(t, collector.fragments)
+	require.Equal(t, [][]byte{{1}, {2}, {3}}, packetizePayloads(t, payloader, 1, sample.Payload))
+	require.Equal(t, [][]byte{{1, 2}, {3}}, packetizePayloads(t, payloader, 2, sample.Payload))
+	require.Equal(t, [][]byte{{1, 2, 3}}, packetizePayloads(t, payloader, 10, sample.Payload))
 }

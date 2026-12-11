@@ -3,24 +3,15 @@
 
 package codecs
 
+import "github.com/pion/rtp/v3"
+
 // G722Payloader payloads G722 packets.
 type G722Payloader struct{}
 
-// Payload fragments an G722 packet across one or more byte arrays.
-func (p *G722Payloader) Payload(mtu uint16, payload []byte) [][]byte {
-	var out [][]byte
-	if payload == nil || mtu == 0 {
-		return out
-	}
-
-	for len(payload) > int(mtu) {
-		o := make([]byte, mtu)
-		copy(o, payload[:mtu])
-		payload = payload[mtu:]
-		out = append(out, o)
-	}
-	o := make([]byte, len(payload))
-	copy(o, payload)
-
-	return append(out, o)
+// PacketizeTo sends a sample of mono G.722. Each encoded octet advances the 8 kHz RTP clock by one tick.
+func (*G722Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	return packetizeAudioOctets(dst, sample, emit)
 }
+
+// G722Depacketizer emits G.722 samples with the timestamp of the first sample.
+type G722Depacketizer struct{ audioPayload }

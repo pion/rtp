@@ -1,82 +1,116 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-// send-h264 demonstrates how to send and receieve RTP packets over the network.
+// send-h264 sends one H.264 access unit to a local RTP receiver.
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
 	"os"
 	"time"
 
-	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs"
 )
 
-func readThread() int {
-	conn, err := net.ListenUDP("udp", &(net.UDPAddr{
-		Port: 0,
-		IP:   net.ParseIP("0.0.0.0"),
-	}))
+const maxPacketSize = 1200
+
+type sender struct {
+	conn   net.Conn
+	header rtp.Header
+	buf    [maxPacketSize]byte
+}
+
+func (s *sender) writePayload(fragment rtp.PayloadFragment) error {
+	header := s.header
+	header.Marker = fragment.Marker
+	header.Timestamp += fragment.TimestampOffset
+
+	// PacketizeTo already wrote the payload immediately after the header.
+	n, err := header.MarshalTo(s.buf[:])
 	if err != nil {
-		panic(err)
+		return err
 	}
+	if _, err = s.conn.Write(s.buf[:n+len(fragment.Payload)]); err != nil {
+		return err
+	}
+	s.header.SequenceNumber++
 
-	go func() {
-		buf := make([]byte, 1024)
-		var pkt rtp.Packet
+	return nil
+}
 
-		for {
-			n, remoteAddr, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				panic(err)
-			}
-
-			if err = pkt.Unmarshal(buf[:n]); err != nil {
-				panic(err)
-			}
-
-			fmt.Printf("Received seq_num %d from %s\n", pkt.SequenceNumber, remoteAddr)
+func receiveFrame(conn *net.UDPConn) error {
+	var buf [maxPacketSize]byte
+	var packet rtp.Packet
+	for {
+		n, addr, err := conn.ReadFromUDP(buf[:])
+		if err != nil {
+			return err
 		}
-	}()
-	if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-		return udpAddr.Port
+		if err := packet.Unmarshal(buf[:n]); err != nil {
+			return err
+		}
+		fmt.Printf("Received seq=%d timestamp=%d marker=%t from %s\n", packet.SequenceNumber, packet.Timestamp, packet.Marker, addr)
+		if packet.Marker {
+			return nil
+		}
+	}
+}
+
+func run() error {
+	data, err := os.ReadFile("output.h264")
+	if err != nil {
+		return err
 	}
 
-	return 0
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = receiver.Close() }()
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(context.Background(), "udp4", receiver.LocalAddr().String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	var seed [10]byte
+	if _, err = rand.Read(seed[:]); err != nil {
+		return err
+	}
+	stream := &sender{conn: conn, header: rtp.Header{
+		Version:        2,
+		PayloadType:    98,
+		SequenceNumber: binary.BigEndian.Uint16(seed[:2]),
+		Timestamp:      binary.BigEndian.Uint32(seed[2:6]),
+		SSRC:           binary.BigEndian.Uint32(seed[6:]),
+	}}
+
+	if err = receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	received := make(chan error, 1)
+	go func() { received <- receiveFrame(receiver) }()
+
+	payloader := &codecs.H264Payloader{}
+	// Reserve the same header space for every fragment of the access unit.
+	dst := stream.buf[stream.header.MarshalSize():]
+	if err = payloader.PacketizeTo(dst, rtp.MediaSample{Payload: data}, stream.writePayload); err != nil {
+		return err
+	}
+
+	return <-received
 }
 
 func main() {
-	data, err := os.ReadFile("output.h264")
-	if err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
-	}
-
-	listeningPort := readThread()
-	conn, err := net.DialUDP("udp", nil, &(net.UDPAddr{
-		Port: listeningPort,
-		IP:   net.ParseIP("0.0.0.0"),
-	}))
-	if err != nil {
-		panic(err)
-	}
-
-	packetizer := rtp.NewPacketizer(100, 98, 0x1234ABCD, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
-
-	// A real application would call Packetize in a loop with proper timing.
-	// For this demo we aren't actually timing things
-	packets := packetizer.Packetize(data, 0)
-
-	for i := range packets {
-		marshaled, err := packets[i].Marshal()
-		if err != nil {
-			panic(err)
-		}
-		if _, err = conn.Write(marshaled); err != nil {
-			panic(err)
-		}
-		time.Sleep(time.Millisecond * 100)
 	}
 }

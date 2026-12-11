@@ -3,19 +3,27 @@
 
 package codecs
 
+import "github.com/pion/rtp/v3"
+
 // OpusPayloader payloads Opus packets.
 type OpusPayloader struct{}
 
-// Payload fragments an Opus packet across one or more byte arrays.
-func (p *OpusPayloader) Payload(_ uint16, payload []byte) [][]byte {
-	if payload == nil {
-		return [][]byte{}
+// PacketizeTo sends one complete Opus packet (RFC 7587 section 4.1).
+func (*OpusPayloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	metadata, ok := sample.Metadata.(AudioMetadata)
+	if sample.Metadata != nil && !ok {
+		return errAudioMetadata
+	}
+	if len(sample.Payload) > len(dst) {
+		return errPayloadBudget
+	}
+	if len(sample.Payload) == 0 {
+		return nil
 	}
 
-	out := make([]byte, len(payload))
-	copy(out, payload)
+	n := copy(dst, sample.Payload)
 
-	return [][]byte{out}
+	return emit(rtp.PayloadFragment{Payload: dst[:n:n], Marker: metadata.TalkspurtStart})
 }
 
 // OpusPacket represents the Opus header that is stored in the payload of an RTP Packet.
@@ -49,3 +57,6 @@ type OpusPartitionHeadChecker struct{}
 func (*OpusPartitionHeadChecker) IsPartitionHead(packet []byte) bool {
 	return (&OpusPacket{}).IsPartitionHead(packet)
 }
+
+// OpusDepacketizer emits one encoded Opus packet per RTP payload.
+type OpusDepacketizer struct{ audioPayload }

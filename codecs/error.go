@@ -3,9 +3,17 @@
 
 package codecs
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"io"
+)
 
 var (
+	errPayloadBudget        = fmt.Errorf("RTP payload budget too small: %w", io.ErrShortBuffer)
+	errAudioMetadata        = errors.New("sample metadata must be codecs.AudioMetadata")
+	errAV1Metadata          = errors.New("sample metadata must be codecs.AV1Metadata")
+	errUnsupportedMetadata  = errors.New("this codec does not accept sample metadata")
 	errShortPacket          = errors.New("packet is not large enough")
 	errNilPacket            = errors.New("invalid nil packet")
 	errTooManyPDiff         = errors.New("too many PDiff")
