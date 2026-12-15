@@ -3,7 +3,11 @@
 
 package codecs
 
-import "github.com/pion/rtp/v3"
+import (
+	"math"
+
+	"github.com/pion/rtp/v3"
+)
 
 func minInt(a, b int) int {
 	if a < b {
@@ -50,6 +54,42 @@ func resizeUint16Slice(s []uint16, desiredSize int) []uint16 {
 	}
 
 	return make([]uint16, desiredSize)
+}
+
+// videoFrame assembles formats whose payload descriptor identifies frame starts.
+type videoFrame struct {
+	unit rtp.MediaUnit
+	open bool
+}
+
+func (f *videoFrame) append(timestamp uint32, payload []byte, start, end bool, emit func(rtp.MediaUnit) error) error {
+	if start {
+		f.unit = rtp.MediaUnit{Timestamp: timestamp}
+		f.open = true
+	}
+	if !f.open || timestamp != f.unit.Timestamp {
+		f.Reset()
+
+		return nil
+	}
+	if end && len(f.unit.Payload) == 0 {
+		f.unit.Payload = payload // borrowed for this callback
+	} else {
+		f.unit.Payload = append(f.unit.Payload, payload...)
+	}
+	if end {
+		unit := f.unit
+		f.Reset()
+
+		return emit(unit)
+	}
+
+	return nil
+}
+
+// Reset discards the incomplete frame.
+func (f *videoFrame) Reset() {
+	*f = videoFrame{}
 }
 
 type audioPayload struct{}
@@ -105,4 +145,16 @@ func packetizeAudioOctets(dst []byte, sample rtp.MediaSample, emit func(rtp.Payl
 	}
 
 	return nil
+}
+
+// Bound packet sizes so NAL unit lengths fit in the 16-bit aggregation fields.
+func videoPayloadSize(dst []byte, sample rtp.MediaSample) (int, error) {
+	if sample.Metadata != nil {
+		return 0, errUnsupportedMetadata
+	}
+	if len(dst) == 0 && len(sample.Payload) > 0 {
+		return 0, errPayloadBudget
+	}
+
+	return min(len(dst), math.MaxUint16), nil
 }

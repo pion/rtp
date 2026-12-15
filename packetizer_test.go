@@ -100,6 +100,7 @@ func TestPacketizeToStopsOnEmitError(t *testing.T) {
 }
 
 func TestPacketizeToRoundTrip(t *testing.T) {
+	// The budget fits each audio packet but forces the video samples to fragment.
 	const budget = 5
 	for _, tc := range []struct {
 		name         string
@@ -110,6 +111,7 @@ func TestPacketizeToRoundTrip(t *testing.T) {
 		{"G711", &codecs.G711Payloader{}, &codecs.G711Depacketizer{}, []byte{1, 2, 3}},
 		{"G722", &codecs.G722Payloader{}, &codecs.G722Depacketizer{}, []byte{1, 2, 3}},
 		{"Opus", &codecs.OpusPayloader{}, &codecs.OpusDepacketizer{}, []byte{0xf8, 0xff, 0xfe}},
+		{"VP8", &codecs.VP8Payloader{}, &codecs.VP8Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &recordingStream{header: rtp.Header{Version: 2, SSRC: 42, Timestamp: 1234}}

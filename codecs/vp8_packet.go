@@ -3,6 +3,12 @@
 
 package codecs
 
+import (
+	"encoding/binary"
+
+	"github.com/pion/rtp/v3"
+)
+
 // VP8Payloader payloads VP8 packets.
 type VP8Payloader struct {
 	EnablePictureID bool
@@ -13,8 +19,13 @@ const (
 	vp8HeaderSize = 1
 )
 
-// Payload fragments a VP8 packet across one or more byte arrays.
-func (p *VP8Payloader) Payload(mtu uint16, payload []byte) [][]byte { //nolint:cyclop
+// PacketizeTo writes one VP8 frame, marking its last packet.
+func (p *VP8Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	size, err := videoPayloadSize(dst, sample)
+	if err != nil || len(sample.Payload) == 0 {
+		return err
+	}
+
 	/*
 	 * https://tools.ietf.org/html/rfc7741#section-4.2
 	 *
@@ -38,50 +49,32 @@ func (p *VP8Payloader) Payload(mtu uint16, payload []byte) [][]byte { //nolint:c
 
 	// Like libwebrtc, always use the 15-bit PictureID so the descriptor size
 	// does not change and SFUs can rewrite the PictureID in place.
-	usingHeaderSize := vp8HeaderSize
+	header := [vp8HeaderSize + 3]byte{0x10} // S
+	headerSize := vp8HeaderSize
 	if p.EnablePictureID {
-		usingHeaderSize = vp8HeaderSize + 3
+		headerSize = len(header)
+		header[0] |= 0x80 // X
+		header[1] = 0x80  // I
+		binary.BigEndian.PutUint16(header[2:], 0x8000|p.pictureID)
+	}
+	if size <= headerSize {
+		return errPayloadBudget
 	}
 
-	maxFragmentSize := int(mtu) - usingHeaderSize
-
-	payloadData := payload
-	payloadDataRemaining := len(payload)
-
-	payloadDataIndex := 0
-	var payloads [][]byte
-
-	// Make sure the fragment/payload size is correct
-	if minInt(maxFragmentSize, payloadDataRemaining) <= 0 {
-		return payloads
-	}
-	first := true
-	for payloadDataRemaining > 0 {
-		currentFragmentSize := minInt(maxFragmentSize, payloadDataRemaining)
-		out := make([]byte, usingHeaderSize+currentFragmentSize)
-
-		if first {
-			out[0] = 0x10
-			first = false
+	p.pictureID = (p.pictureID + 1) & 0x7fff
+	payload := sample.Payload
+	for len(payload) > 0 {
+		copy(dst, header[:headerSize])
+		header[0] &^= 0x10 // Only the first fragment starts a partition.
+		n := copy(dst[headerSize:size], payload)
+		payload = payload[n:]
+		end := headerSize + n
+		if err := emit(rtp.PayloadFragment{Payload: dst[:end:end], Marker: len(payload) == 0}); err != nil {
+			return err
 		}
-		if p.EnablePictureID {
-			out[0] |= 0x80
-			out[1] |= 0x80
-			out[2] |= 0x80 | uint8((p.pictureID>>8)&0x7F) // nolint: gosec // G115 false positive
-			out[3] |= uint8(p.pictureID & 0xFF)           // nolint: gosec // G115 false positive
-		}
-
-		copy(out[usingHeaderSize:], payloadData[payloadDataIndex:payloadDataIndex+currentFragmentSize])
-		payloads = append(payloads, out)
-
-		payloadDataRemaining -= currentFragmentSize
-		payloadDataIndex += currentFragmentSize
 	}
 
-	p.pictureID++
-	p.pictureID &= 0x7FFF
-
-	return payloads
+	return nil
 }
 
 // VP8Packet represents the VP8 header that is stored in the payload of an RTP Packet.
@@ -225,4 +218,26 @@ func (*VP8Packet) IsPartitionHead(payload []byte) bool {
 	}
 
 	return (payload[0] & 0x10) != 0
+}
+
+// VP8Depacketizer reconstructs VP8 frames.
+type VP8Depacketizer struct{ videoFrame }
+
+// Depacketize consumes an ordered VP8 RTP packet.
+func (d *VP8Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	if packet == nil {
+		return errNilPacket
+	}
+	if packet.Padding && len(packet.Payload) == 0 {
+		return nil
+	}
+	var descriptor VP8Packet
+	media, err := descriptor.Unmarshal(packet.Payload)
+	if err != nil {
+		d.Reset()
+
+		return err
+	}
+
+	return d.append(packet.Timestamp, media, descriptor.S == 1 && descriptor.PID == 0, packet.Marker, emit)
 }
