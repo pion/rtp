@@ -6,6 +6,7 @@ package codecs
 import (
 	"bytes"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/pion/rtp/v3"
@@ -244,6 +245,47 @@ func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 		})
 
 		assert.Equal(t, 0.0, allocs)
+	}
+}
+
+func mediaPacket(timestamp uint32, marker bool, payload ...byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Timestamp: timestamp, Marker: marker}, Payload: payload}
+}
+
+func collectUnits(units *[]rtp.MediaUnit) func(rtp.MediaUnit) error {
+	return func(unit rtp.MediaUnit) error {
+		unit.Payload = slices.Clone(unit.Payload)
+		*units = append(*units, unit)
+
+		return nil
+	}
+}
+
+func TestDepacketizeDescriptorOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		decoder            rtp.Depacketizer
+		single, start, end byte
+	}{
+		{"VP8", &VP8Depacketizer{}, 0x10, 0x10, 0x00},
+		{"VP9", &VP9Depacketizer{}, 0x0c, 0x08, 0x04},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var units []rtp.MediaUnit
+			emit := collectUnits(&units)
+			d := tc.decoder
+			require.ErrorIs(t, d.Depacketize(mediaPacket(1, true, tc.single), emit), errShortPacket)
+
+			require.NoError(t, d.Depacketize(mediaPacket(2, false, tc.start, 1), emit))
+			require.ErrorIs(t, d.Depacketize(mediaPacket(2, true, tc.end), emit), errShortPacket)
+			require.NoError(t, d.Depacketize(mediaPacket(2, true, tc.end, 2), emit))
+			require.Empty(t, units)
+
+			require.NoError(t, d.Depacketize(mediaPacket(3, false, tc.start, 3), emit))
+			require.NoError(t, d.Depacketize(&rtp.Packet{Header: rtp.Header{Padding: true}}, emit))
+			require.NoError(t, d.Depacketize(mediaPacket(3, true, tc.end, 4), emit))
+			require.Equal(t, []rtp.MediaUnit{{Timestamp: 3, Payload: []byte{3, 4}}}, units)
+		})
 	}
 }
 

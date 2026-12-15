@@ -4,10 +4,14 @@
 package codecs
 
 import (
+	"bytes"
+	"io"
 	"math/rand"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestVP9Packet_Unmarshal(t *testing.T) {
@@ -272,7 +276,7 @@ func TestVP9Packet_Unmarshal_ReusedPacketDoesNotAllocate(t *testing.T) {
 	assert.Zero(t, allocs)
 }
 
-func TestVP9Payloader_Payload(t *testing.T) {
+func TestVP9Payloader_PacketizeTo(t *testing.T) {
 	r0 := int(rand.New(rand.NewSource(0)).Int31n(0x7FFF)) //nolint:gosec
 	var rands [][2]byte
 	for range 10 {
@@ -283,8 +287,9 @@ func TestVP9Payloader_Payload(t *testing.T) {
 	cases := map[string]struct {
 		b        [][]byte
 		flexible bool
-		mtu      uint16
+		mtu      int
 		res      [][]byte
+		wantErr  error
 	}{
 		"flexible NilPayload": {
 			b:        [][]byte{nil},
@@ -293,6 +298,7 @@ func TestVP9Payloader_Payload(t *testing.T) {
 			res:      [][]byte{},
 		},
 		"flexible SmallMTU": {
+			wantErr:  io.ErrShortBuffer,
 			b:        [][]byte{{0x00, 0x00}},
 			flexible: true,
 			mtu:      1,
@@ -341,9 +347,10 @@ func TestVP9Payloader_Payload(t *testing.T) {
 			res: [][]byte{},
 		},
 		"non-flexible SmallMTU": {
-			b:   [][]byte{{0x82, 0x49, 0x83, 0x42, 0x0, 0x77, 0xf0, 0x32, 0x34}},
-			mtu: 1,
-			res: [][]byte{},
+			wantErr: io.ErrShortBuffer,
+			b:       [][]byte{{0x82, 0x49, 0x83, 0x42, 0x0, 0x77, 0xf0, 0x32, 0x34}},
+			mtu:     1,
+			res:     [][]byte{},
 		},
 		"non-flexible OnePacket key frame": {
 			b:   [][]byte{{0x82, 0x49, 0x83, 0x42, 0x0, 0x77, 0xf0, 0x32, 0x34}},
@@ -409,41 +416,38 @@ func TestVP9Payloader_Payload(t *testing.T) {
 				},
 			}
 
+			dst := make([]byte, testCase.mtu)
 			res := [][]byte{}
-			for _, b := range testCase.b {
-				res = append(res, pck.Payload(testCase.mtu, b)...)
+			for _, payload := range testCase.b {
+				err := pck.PacketizeTo(dst, rtp.MediaSample{Payload: payload}, func(f rtp.PayloadFragment) error {
+					res = append(res, bytes.Clone(f.Payload))
+
+					return nil
+				})
+				require.ErrorIs(t, err, testCase.wantErr)
 			}
 			assert.Equal(t, testCase.res, res)
 		})
 	}
 
 	t.Run("PictureIDOverflow", func(t *testing.T) {
-		pck := VP9Payloader{
-			FlexibleMode: true,
-			InitialPictureIDFn: func() uint16 {
-				return uint16(rand.New(rand.NewSource(0)).Int31n(0x7FFF)) //nolint:gosec
-			},
-		}
-		pPrev := VP9Packet{}
-		for i := range 0x8000 {
-			res := pck.Payload(4, []byte{0x01})
-			packet := VP9Packet{}
-			_, err := packet.Unmarshal(res[0])
-			assert.NoError(t, err)
+		pck := VP9Payloader{FlexibleMode: true, InitialPictureIDFn: func() uint16 { return 0x7fff }}
+		dst := make([]byte, 4)
+		sample := rtp.MediaSample{Payload: []byte{0x01}}
+		var count int
+		emit := func(fragment rtp.PayloadFragment) error {
+			var packet VP9Packet
+			_, err := packet.Unmarshal(fragment.Payload)
+			require.NoError(t, err)
+			assert.Equal(t, (0x7fff+count)&0x7fff, int(packet.PictureID))
+			count++
 
-			if i > 0 {
-				if pPrev.PictureID == 0x7FFF {
-					assert.Equal(
-						t, uint16(0), packet.PictureID,
-						"Picture ID next to 0x7FFF must be 0",
-					)
-				} else {
-					assert.Equal(t, pPrev.PictureID+1, packet.PictureID, "Picture ID next must be incremented by 1")
-				}
-			}
-
-			pPrev = packet
+			return nil
 		}
+		for range 0x8000 {
+			require.NoError(t, pck.PacketizeTo(dst, sample, emit))
+		}
+		require.Equal(t, 0x8000, count)
 	})
 }
 
@@ -462,4 +466,34 @@ func TestVP9IsPartitionHead(t *testing.T) {
 			"VP9 RTP packet without B flag should not be head of a new partition",
 		)
 	})
+}
+
+func TestVP9PacketizeToRetry(t *testing.T) {
+	payloader := VP9Payloader{FlexibleMode: true, InitialPictureIDFn: func() uint16 { return 42 }}
+	sample := rtp.MediaSample{Payload: []byte{1}}
+	var collector fragmentCollector
+	require.Error(t, payloader.PacketizeTo(make([]byte, 3), sample, collector.emit))
+	require.Empty(t, collector.fragments)
+
+	require.NoError(t, payloader.PacketizeTo(make([]byte, 4), sample, collector.emit))
+	require.Len(t, collector.fragments, 1)
+	var packet VP9Packet
+	_, err := packet.Unmarshal(collector.fragments[0].Payload)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(42), packet.PictureID)
+}
+
+func TestVP9DepacketizeFrameBoundaries(t *testing.T) {
+	var decoder VP9Depacketizer
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	start := mediaPacket(123, false, 0x08, 1)
+	require.NoError(t, decoder.Depacketize(start, emit))
+	start.Payload[1] = 99 // callers can immediately reuse the input buffer
+	require.NoError(t, decoder.Depacketize(mediaPacket(123, false, 0x04, 2), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(123, true, 0x0c, 3), emit))
+	require.Equal(t, []rtp.MediaUnit{
+		{Timestamp: 123, Payload: []byte{1, 2}},
+		{Timestamp: 123, Payload: []byte{3}},
+	}, units)
 }

@@ -3,7 +3,11 @@
 
 package codecs
 
-import "github.com/pion/rtp/v3"
+import (
+	"math"
+
+	"github.com/pion/rtp/v3"
+)
 
 func minInt(a, b int) int {
 	if a < b {
@@ -146,4 +150,16 @@ func packetizeAudioOctets(dst []byte, sample rtp.MediaSample, emit func(rtp.Payl
 	}
 
 	return nil
+}
+
+// Bound packet sizes so NAL unit lengths fit in the 16-bit aggregation fields.
+func videoPayloadSize(dst []byte, sample rtp.MediaSample) (int, error) {
+	if sample.Metadata != nil {
+		return 0, errUnsupportedMetadata
+	}
+	if len(dst) == 0 && len(sample.Payload) > 0 {
+		return 0, errPayloadBudget
+	}
+
+	return min(len(dst), math.MaxUint16), nil
 }
