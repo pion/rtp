@@ -4,9 +4,11 @@
 package codecs
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
+
+	"github.com/pion/rtp/v3"
 )
 
 var (
@@ -26,55 +28,8 @@ const (
 	// https://datatracker.ietf.org/doc/html/rfc9328#section-4.3.2
 	h266NaluAggregationPacketType = 28
 	// https://datatracker.ietf.org/doc/html/rfc9328#section-4.3.3
-	h266NaluFragmentationUnitType  = 29
-	h266AggregatedPacketMaxSize    = ^uint16(0)
-	h266AggregatedPacketLengthSize = 2
+	h266NaluFragmentationUnitType = 29
 )
-
-func emitH266Nalus(nals []byte, emit func([]byte)) {
-	// look for 3-byte NALU start code
-	start := bytes.Index(nals, naluStartCode)
-	offset := 3
-
-	if start == -1 {
-		// no start code, emit the whole buffer
-		emit(nals)
-
-		return
-	}
-
-	length := len(nals)
-
-	for start < length {
-		// look for the next NALU start (end of this NALU)
-		end := bytes.Index(nals[start+offset:], naluStartCode)
-		if end == -1 {
-			// no more NALUs, emit the rest of the buffer
-			emit(nals[start+offset:])
-
-			break
-		}
-
-		// next NALU start
-		nextStart := start + offset + end
-
-		// check if the next NALU is actually a 4-byte start code
-		endIs4Byte := nals[nextStart-1] == 0
-		if endIs4Byte {
-			nextStart--
-		}
-
-		emit(nals[start+offset : nextStart])
-
-		start = nextStart
-
-		if endIs4Byte {
-			offset = 4
-		} else {
-			offset = 3
-		}
-	}
-}
 
 type isH266Packet interface {
 	isH266Packet()
@@ -168,15 +123,6 @@ type h266SingleNALUnitPacket struct {
 	payload []byte
 }
 
-func (p *h266SingleNALUnitPacket) wireSize() int {
-	donlSize := 0
-	if p.donl != nil {
-		donlSize = 2
-	}
-
-	return h266NaluHeaderSize + donlSize + len(p.payload)
-}
-
 func (p h266SingleNALUnitPacket) isH266Packet() {}
 
 func (p *h266SingleNALUnitPacket) packetize(buf []byte) []byte {
@@ -214,103 +160,17 @@ type h266AggregationPacket struct {
 	payload       []byte
 }
 
-// returns whether this NALU can even fit inside an AP with another NALU.
-func canAggregate(mtu uint16, packet *h266SingleNALUnitPacket) bool {
-	// must leave enough space for the AP header, optionally its DONL field, 2 length headers and a 2nd AU's header
-	return packet.wireSize()+(h266AggregatedPacketLengthSize*2)+h266NaluHeaderSize <= int(mtu)
-}
-
-// returns whether inserting a new packet will make this list of packets too big to aggregate within the MTU.
-func shouldAggregateNow(mtu uint16, packets []h266SingleNALUnitPacket, newPacket h266SingleNALUnitPacket) bool {
-	if len(packets) < 1 {
-		return false
-	}
-	// AP header + each AU's size field
-	totalSize := h266NaluHeaderSize + ((len(packets) + 1) * h266AggregatedPacketLengthSize)
-	hasDonl := packets[0].donl != nil
-	// first AU's DONL field
-	if hasDonl {
-		totalSize += 2
-	}
-	for _, p := range packets {
-		totalSize += p.wireSize()
-		// individual AUs have their DONL fields removed
-		if hasDonl {
-			totalSize -= 2
-		}
-	}
-	totalSize += newPacket.wireSize()
-	if hasDonl {
-		totalSize -= 2
+// The aggregate uses the lowest layer ID and TID among its NAL units, and
+// carries the forbidden bit if any NAL unit sets it (RFC 9328, section 4.3.2).
+func h266AggregationHeader(first, next h266NALUHeader) h266NALUHeader {
+	header := uint16(h266NaluAggregationPacketType << 3)
+	header |= uint16(min(first.LayerID(), next.LayerID())) << 8
+	header |= uint16(min(first.TID(), next.TID()))
+	if first.F() || next.F() {
+		header |= 1 << 15
 	}
 
-	return totalSize > int(mtu)
-}
-
-// Reference: https://datatracker.ietf.org/doc/html/rfc9328#section-4.3.2
-func newH266AggregationPacket(packets []h266SingleNALUnitPacket) (*h266AggregationPacket, error) {
-	if packets == nil {
-		return nil, errNilPacket
-	}
-	if len(packets) < 2 {
-		return nil, errNotEnoughPackets
-	}
-
-	header := uint16(0)
-	// type 28
-	header |= 28 << 3
-
-	firstPacket := packets[0]
-	if firstPacket.wireSize() > int(h266AggregatedPacketMaxSize) {
-		return nil, errPacketTooLarge
-	}
-
-	fBit := firstPacket.payloadHeader.F()
-	layerID := firstPacket.payloadHeader.LayerID()
-	tid := firstPacket.payloadHeader.TID()
-
-	payload := make([]byte, 0)
-
-	for _, packet := range packets {
-		// following AUs' DONs are derived as the previous AU's DON + 1
-		packet.donl = nil
-
-		if packet.wireSize() > int(h266AggregatedPacketMaxSize) {
-			return nil, errPacketTooLarge
-		}
-
-		if packet.payloadHeader.F() {
-			fBit = true
-		}
-		pLayerID := packet.payloadHeader.LayerID()
-		if pLayerID < layerID {
-			layerID = pLayerID
-		}
-		pTid := packet.payloadHeader.TID()
-		if pTid < tid {
-			tid = pTid
-		}
-
-		// nolint: gosec // Already checked for max size
-		payload = binary.BigEndian.AppendUint16(payload, uint16(packet.wireSize()))
-
-		payload = packet.packetize(payload)
-	}
-
-	header |= uint16(tid)
-	header |= uint16(layerID) << 8
-
-	if fBit {
-		header |= uint16(0b1) << 15
-	}
-
-	packet := h266AggregationPacket{
-		h266NALUHeader(header),
-		firstPacket.donl,
-		payload,
-	}
-
-	return &packet, nil
+	return h266NALUHeader(header)
 }
 
 func splitH266AggregationPacket(packet h266AggregationPacket) ([]h266SingleNALUnitPacket, error) {
@@ -461,63 +321,35 @@ func rebuildH266FragmentationPacketHeader(
 	return h266NALUHeader((uint16(payloadHeader) & typeMask) | (uint16(origType) << 3))
 }
 
-// Splits a H266SingleNALUnitPacket into many FU packets.
-//
-// Errors if the packet would result in a single FU packet.
-//
-// The P bit is not set in any case.
-func newH266FragmentationPackets(mtu uint16, packet *h266SingleNALUnitPacket) ([]h266FragmentationPacket, error) {
-	if packet == nil {
-		return nil, errNilPacket
-	}
-
-	// size of Header, FU header and (optionally) the DONL
-	overheadSize := 3
+// emitH266Fragments splits a NAL unit into at least two fragmentation units.
+func emitH266Fragments(mtu int, packet h266SingleNALUnitPacket, emit func(h266FragmentationPacket) error) error {
+	bodySize := mtu - h266NaluHeaderSize - 1
 	if packet.donl != nil {
-		overheadSize += 2
+		bodySize -= h266NaluDonlSize
+	}
+	if bodySize <= 0 {
+		return errPayloadBudget
+	}
+	if len(packet.payload) <= bodySize {
+		return errShortPacket
 	}
 
-	sliceSize := int(mtu) - overheadSize
-
-	if len(packet.payload) <= sliceSize {
-		return nil, errShortPacket
-	}
-
-	packets := make([]h266FragmentationPacket, 0)
-	header := newH266FragmentationPacketHeader(packet.payloadHeader)
-
-	fuPayload := packet.payload
-
-	firstPacket := h266FragmentationPacket{
-		payloadHeader: header,
-		fuHeader:      newH266FragmentationUnitHeader(packet.payloadHeader, true, false, false),
+	fragment := h266FragmentationPacket{
+		payloadHeader: newH266FragmentationPacketHeader(packet.payloadHeader),
 		donl:          packet.donl,
-		payload:       fuPayload[:sliceSize],
 	}
-	packets = append(packets, firstPacket)
-	fuPayload = fuPayload[sliceSize:]
-
-	for len(fuPayload) > sliceSize {
-		p := h266FragmentationPacket{
-			payloadHeader: header,
-			fuHeader:      newH266FragmentationUnitHeader(packet.payloadHeader, false, false, false),
-			donl:          nil,
-			payload:       fuPayload[:sliceSize],
+	for offset := 0; offset < len(packet.payload); {
+		size := min(bodySize, len(packet.payload)-offset)
+		fragment.payload = packet.payload[offset : offset+size]
+		fragment.fuHeader = newH266FragmentationUnitHeader(packet.payloadHeader, offset == 0, offset+size == len(packet.payload), false)
+		if err := emit(fragment); err != nil {
+			return err
 		}
-		packets = append(packets, p)
-
-		fuPayload = fuPayload[sliceSize:]
+		fragment.donl = nil
+		offset += size
 	}
 
-	lastPacket := h266FragmentationPacket{
-		payloadHeader: header,
-		fuHeader:      newH266FragmentationUnitHeader(packet.payloadHeader, false, true, false),
-		donl:          nil,
-		payload:       fuPayload,
-	}
-	packets = append(packets, lastPacket)
-
-	return packets, nil
+	return nil
 }
 
 func rebuildH266FragmentationPackets(packets []h266FragmentationPacket) (*h266SingleNALUnitPacket, error) {
@@ -627,8 +459,26 @@ func parseH266Packet(buf []byte, hasDonl bool) (isH266Packet, error) { // nolint
 }
 
 type H266Depacketizer struct {
+	unit     accessUnit
 	hasDonl  bool
 	partials []h266FragmentationPacket
+}
+
+// Depacketize consumes an ordered RTP packet and emits complete Annex B access units.
+func (d *H266Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	return d.unit.push(packet, d, emit)
+}
+
+func (d *H266Depacketizer) decodeFragment(payload []byte) ([]byte, bool, error) {
+	media, err := d.Unmarshal(payload)
+
+	return media, len(d.partials) != 0, err
+}
+
+// Reset discards incomplete H.266 access units and NAL fragments.
+func (d *H266Depacketizer) Reset() {
+	d.unit = accessUnit{}
+	d.partials = nil
 }
 
 func (d *H266Depacketizer) Unmarshal(packet []byte) ([]byte, error) { //nolint: cyclop
@@ -675,6 +525,7 @@ func (d *H266Depacketizer) Unmarshal(packet []byte) ([]byte, error) { //nolint: 
 				return nil, errExpectFragmentationStartUnit
 			}
 
+			fragment.payload = slices.Clone(fragment.payload)
 			d.partials = append(d.partials, *fragment)
 
 			return nil, nil
@@ -710,76 +561,61 @@ func (d *H266Depacketizer) Unmarshal(packet []byte) ([]byte, error) { //nolint: 
 	return output, nil
 }
 
-type H266Packetizer struct {
-	naluBuffer []h266SingleNALUnitPacket
-}
+// H266Packetizer packetizes H.266 access units.
+type H266Packetizer struct{}
 
-func (p *H266Packetizer) Payload(mtu uint16, payload []byte) [][]byte { //nolint: cyclop
-	var payloads [][]byte
-
-	flushBuffer := func() {
-		switch len(p.naluBuffer) {
-		case 0:
-			return
-		case 1:
-			packetized := p.naluBuffer[0].packetize(make([]byte, 0))
-			p.naluBuffer = p.naluBuffer[:0]
-			payloads = append(payloads, packetized)
-		default:
-			aggrPacket, err := newH266AggregationPacket(p.naluBuffer)
-			p.naluBuffer = p.naluBuffer[:0]
-			if err != nil {
-				return
-			}
-			packetized := aggrPacket.packetize(make([]byte, 0))
-			payloads = append(payloads, packetized)
+// PacketizeTo writes one H.266 access unit into dst, marking its last packet.
+func (*H266Packetizer) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	size, err := videoPayloadSize(dst, sample)
+	if err != nil {
+		return err
+	}
+	writer := videoWriter{dst: dst[:size:size], emit: emit}
+	for nalu := range nalus(sample.Payload) {
+		if len(nalu) < h266NaluHeaderSize {
+			continue
+		}
+		header := h266NALUHeader(binary.BigEndian.Uint16(nalu))
+		if header.IsAggregationPacket() || header.IsFragmentationUnit() {
+			continue
+		}
+		packet := h266SingleNALUnitPacket{payloadHeader: header, payload: nalu[h266NaluHeaderSize:]}
+		if err := writeH266NALU(&writer, packet); err != nil {
+			return err
 		}
 	}
 
-	emitH266Nalus(payload, func(nalu []byte) {
-		if len(nalu) < h266NaluHeaderSize {
-			return
-		}
+	return writer.finish()
+}
 
-		parsedPacket, err := parseH266Packet(nalu, false)
-		if err != nil {
-			return
-		}
-
-		// ignores RFC9328 packets
-		packet, ok := parsedPacket.(*h266SingleNALUnitPacket)
-		if !ok {
-			return
-		}
-
-		if len(nalu) > int(mtu) { //nolint:nestif
-			flushBuffer()
-			fragments, err := newH266FragmentationPackets(mtu, packet)
+func writeH266NALU(writer *videoWriter, packet h266SingleNALUnitPacket) error {
+	size := h266NaluHeaderSize + len(packet.payload)
+	if size > len(writer.dst) {
+		return emitH266Fragments(len(writer.dst), packet, func(fragment h266FragmentationPacket) error {
+			dst, err := writer.next(h266NaluHeaderSize + 1 + len(fragment.payload))
 			if err != nil {
-				return
+				return err
 			}
-			for _, f := range fragments {
-				packetized := f.packetize(make([]byte, 0))
-				payloads = append(payloads, packetized)
-			}
-		} else {
-			if len(p.naluBuffer) == 0 {
-				if canAggregate(mtu, packet) {
-					p.naluBuffer = append(p.naluBuffer, *packet)
-				} else {
-					payloads = append(payloads, nalu)
-				}
-			} else {
-				// can't fit any more packets, just send what we have and make current first in buffer
-				if shouldAggregateNow(mtu, p.naluBuffer, *packet) {
-					flushBuffer()
-				}
-				p.naluBuffer = append(p.naluBuffer, *packet)
-			}
+			fragment.packetize(dst[:0])
+
+			return nil
+		})
+	}
+
+	if writer.n > 0 {
+		previous := h266NALUHeader(binary.BigEndian.Uint16(writer.dst))
+		if !previous.IsFragmentationUnit() && writer.appendAggregationUnit(uint16(packet.payloadHeader), packet.payload, previous.IsAggregationPacket()) {
+			binary.BigEndian.PutUint16(writer.dst, uint16(h266AggregationHeader(previous, packet.payloadHeader)))
+
+			return nil
 		}
-	})
+	}
 
-	flushBuffer()
+	dst, err := writer.next(size)
+	if err != nil {
+		return err
+	}
+	packet.packetize(dst[:0])
 
-	return payloads
+	return nil
 }
