@@ -267,6 +267,10 @@ func (p *VP9Packet) Unmarshal(packet []byte) ([]byte, error) { // nolint:cyclop
 	p.V = packet[0]&0x02 != 0
 	p.Z = packet[0]&0x01 != 0
 
+	p.PDiff = p.PDiff[:0]
+	p.PGTID = p.PGTID[:0]
+	p.PGU = p.PGU[:0]
+
 	pos := 1
 	var err error
 
