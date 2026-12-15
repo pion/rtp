@@ -535,6 +535,44 @@ func TestH266PacketizeTo(t *testing.T) {
 	require.Empty(t, collector.fragments)
 }
 
+func TestH266PacketizeToShortBufferRetry(t *testing.T) {
+	var packetizer H266Packetizer
+	var collector fragmentCollector
+	dst := make([]byte, 4)
+	sample := rtp.MediaSample{Payload: []byte{
+		0, 0, 1, 0, 0x09, 1,
+		0, 0, 1, 0, 0x11, 2,
+		0, 0, 1, 0, 0x19, 3, 4,
+	}}
+
+	require.ErrorIs(t, packetizer.PacketizeTo(dst[:3], sample, collector.emit), io.ErrShortBuffer)
+	require.Empty(t, collector.fragments)
+
+	require.NoError(t, packetizer.PacketizeTo(dst, sample, collector.emit))
+	require.Equal(t, []rtp.PayloadFragment{
+		{Payload: []byte{0, 0x09, 1}},
+		{Payload: []byte{0, 0x11, 2}},
+		{Payload: []byte{0, 0x19, 3, 4}, Marker: true},
+	}, collector.fragments)
+}
+
+func TestH266PacketizeToSmallNALUs(t *testing.T) {
+	var packetizer H266Packetizer
+	var collector fragmentCollector
+	sample := rtp.MediaSample{Payload: []byte{
+		0, 0, 1, 0, 0x09, 1,
+		0, 0, 1, 0, 0xe1, 3, 4, // Skip aggregation packets.
+		0, 0, 1, 0, 0x11, 2,
+		0, 0, 1, 0, 0xe9, 5, 6, // Skip fragmentation units.
+	}}
+
+	require.NoError(t, packetizer.PacketizeTo(make([]byte, 3), sample, collector.emit))
+	require.Equal(t, []rtp.PayloadFragment{
+		{Payload: []byte{0, 0x09, 1}},
+		{Payload: []byte{0, 0x11, 2}, Marker: true},
+	}, collector.fragments)
+}
+
 func TestH266Packetizer_Aggregated(t *testing.T) {
 	packetizer := H266Packetizer{}
 	// type 0, 8 payload length

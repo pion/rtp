@@ -28,7 +28,8 @@ const (
 	// https://datatracker.ietf.org/doc/html/rfc9328#section-4.3.2
 	h266NaluAggregationPacketType = 28
 	// https://datatracker.ietf.org/doc/html/rfc9328#section-4.3.3
-	h266NaluFragmentationUnitType = 29
+	h266NaluFragmentationUnitType   = 29
+	h266FragmentationUnitHeaderSize = 1
 )
 
 type isH266Packet interface {
@@ -323,7 +324,7 @@ func rebuildH266FragmentationPacketHeader(
 
 // emitH266Fragments splits a NAL unit into at least two fragmentation units.
 func emitH266Fragments(mtu int, packet h266SingleNALUnitPacket, emit func(h266FragmentationPacket) error) error {
-	bodySize := mtu - h266NaluHeaderSize - 1
+	bodySize := mtu - h266NaluHeaderSize - h266FragmentationUnitHeaderSize
 	if packet.donl != nil {
 		bodySize -= h266NaluDonlSize
 	}
@@ -570,8 +571,20 @@ func (*H266Packetizer) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func
 	if err != nil {
 		return err
 	}
-	writer := videoWriter{dst: dst[:size:size], emit: emit}
-	for nalu := range nalus(sample.Payload) {
+	// Without room for an FU payload, check the entire access unit before
+	// emitting any NAL units so the caller can retry with a larger buffer.
+	if size <= h266NaluHeaderSize+h266FragmentationUnitHeaderSize {
+		if err = packetizeH266(dst, sample.Payload, func(rtp.PayloadFragment) error { return nil }); err != nil {
+			return err
+		}
+	}
+
+	return packetizeH266(dst[:size:size], sample.Payload, emit)
+}
+
+func packetizeH266(dst, payload []byte, emit func(rtp.PayloadFragment) error) error {
+	writer := videoWriter{dst: dst, emit: emit}
+	for nalu := range nalus(payload) {
 		if len(nalu) < h266NaluHeaderSize {
 			continue
 		}
@@ -592,7 +605,7 @@ func writeH266NALU(writer *videoWriter, packet h266SingleNALUnitPacket) error {
 	size := h266NaluHeaderSize + len(packet.payload)
 	if size > len(writer.dst) {
 		return emitH266Fragments(len(writer.dst), packet, func(fragment h266FragmentationPacket) error {
-			dst, err := writer.next(h266NaluHeaderSize + 1 + len(fragment.payload))
+			dst, err := writer.next(h266NaluHeaderSize + h266FragmentationUnitHeaderSize + len(fragment.payload))
 			if err != nil {
 				return err
 			}
