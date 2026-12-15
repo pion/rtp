@@ -114,6 +114,7 @@ func TestPacketizeToRoundTrip(t *testing.T) {
 		{"VP8", &codecs.VP8Payloader{}, &codecs.VP8Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
 		{"VP9", &codecs.VP9Payloader{FlexibleMode: true}, &codecs.VP9Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
 		{"AV1", &codecs.AV1Payloader{}, &codecs.AV1Depacketizer{}, []byte{0x32, 5, 1, 2, 3, 4, 5}},
+		{"H264", &codecs.H264Payloader{}, &codecs.H264Depacketizer{}, []byte{0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5}},
 		{"H265", &codecs.H265Payloader{}, &codecs.H265Depacketizer{}, []byte{0, 0, 0, 1, 0x26, 1, 2, 3, 4, 5}},
 		{"H266", &codecs.H266Packetizer{}, &codecs.H266Depacketizer{}, []byte{0, 0, 0, 1, 0, 0x39, 2, 3, 4, 5}},
 	} {
@@ -183,6 +184,78 @@ func testPacketizeToInputs(t *testing.T, payloader rtp.Payloader, sample rtp.Med
 	sample.Metadata = nil
 	require.NoError(t, payloader.PacketizeTo(dst, sample, emit))
 	require.Equal(t, 1, calls)
+}
+
+func TestReplacingPayloaderPreservesCallerStream(t *testing.T) {
+	stream := &recordingStream{header: rtp.Header{
+		Version: 2, SSRC: 42, PayloadType: 96, SequenceNumber: math.MaxUint16 - 1,
+		Timestamp: 90000, CSRC: []uint32{12},
+	}}
+	require.NoError(t, stream.header.SetExtension(1, []byte{1, 2, 3}))
+	const mtu = 29
+	var buf [mtu]byte
+	dst := buf[stream.header.MarshalSize():]
+	require.Len(t, dst, 5)
+
+	sample := rtp.MediaSample{Payload: []byte{0x65, 1, 2, 3, 4, 5, 6}}
+	var payloader rtp.Payloader = &codecs.H264Payloader{}
+	require.NoError(t, payloader.PacketizeTo(dst, sample, stream.writePayload))
+	require.Len(t, stream.packets, 2)
+
+	padding := rtp.Packet{Header: stream.header}
+	padding.Header.Padding, padding.Header.PaddingSize = true, 1
+	require.NoError(t, stream.write(padding))
+
+	payloader = &codecs.H264Payloader{}
+	stream.header.Timestamp += 3000
+	require.NoError(t, payloader.PacketizeTo(dst, rtp.MediaSample{Payload: []byte{0x61, 7}}, stream.writePayload))
+
+	stream.header.Timestamp = 0
+	require.NoError(t, payloader.PacketizeTo(dst, rtp.MediaSample{Payload: []byte{0x61, 8}}, stream.writePayload))
+
+	wantTimes := []uint32{90000, 90000, 90000, 93000, 0}
+	wantSeqs := []uint16{65534, 65535, 0, 1, 2}
+	wantMarkers := []bool{false, true, false, true, true}
+	require.Len(t, stream.packets, len(wantTimes))
+	for i, wire := range stream.packets {
+		require.LessOrEqual(t, len(wire), mtu)
+		var packet rtp.Packet
+		require.NoError(t, packet.Unmarshal(wire))
+		assert.Equal(t, wantTimes[i], packet.Timestamp)
+		assert.Equal(t, wantSeqs[i], packet.SequenceNumber)
+		assert.Equal(t, wantMarkers[i], packet.Marker)
+		assert.Equal(t, i == 2, packet.Padding)
+		assert.Equal(t, stream.header.SSRC, packet.SSRC)
+		assert.Equal(t, stream.header.PayloadType, packet.PayloadType)
+		assert.Equal(t, stream.header.CSRC, packet.CSRC)
+		assert.Equal(t, []byte{1, 2, 3}, packet.GetExtension(1))
+	}
+}
+
+func BenchmarkPacketizeToH264(b *testing.B) {
+	// An Annex B access unit with parameter sets and a fragmented IDR slice.
+	data := []byte{0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 4, 0, 0, 1, 0x65}
+	data = append(data, bytes.Repeat([]byte{0xff}, 6000)...)
+	sample := rtp.MediaSample{Payload: data}
+	header := rtp.Header{Version: 2, PayloadType: 96, SSRC: 1}
+	var buf [1200]byte
+	dst := buf[header.MarshalSize():]
+	emit := func(fragment rtp.PayloadFragment) error {
+		header.Marker = fragment.Marker
+		_, err := header.MarshalTo(buf[:])
+		header.SequenceNumber++
+
+		return err
+	}
+	var payloader codecs.H264Payloader
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := payloader.PacketizeTo(dst, sample, emit); err != nil {
+			b.Fatal(err)
+		}
+		header.Timestamp += 3000
+	}
 }
 
 func FuzzG722PacketizeTo(f *testing.F) {
