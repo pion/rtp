@@ -6,12 +6,16 @@ package codecs
 import (
 	"fmt"
 
+	"github.com/pion/rtp/v3"
 	"github.com/pion/rtp/v3/codecs/av1/obu"
 )
 
 // AV1Depacketizer is a AV1 RTP Packet depacketizer.
 // Reads AV1 packets from a RTP stream and outputs AV1 low overhead bitstream.
 type AV1Depacketizer struct {
+	unit        accessUnit
+	discardUnit bool
+
 	// holds the fragmented OBU from the previous packet.
 	buffer []byte
 
@@ -19,6 +23,38 @@ type AV1Depacketizer struct {
 	Z, Y, N bool
 
 	videoDepacketizer
+}
+
+// Depacketize emits complete temporal units on a marker or timestamp change.
+func (d *AV1Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	return d.unit.push(packet, d, emit)
+}
+
+// Flush emits the final unmarked temporal unit if complete.
+func (d *AV1Depacketizer) Flush(emit func(rtp.MediaUnit) error) error {
+	return d.unit.finish(d, emit)
+}
+
+func (d *AV1Depacketizer) decodeFragment(payload []byte) ([]byte, bool, error) {
+	if !d.discardUnit && len(payload) > 1 {
+		continuation := payload[0]&av1ZMask != 0
+		d.discardUnit = continuation != d.unit.fragmentPending || (continuation && payload[0]&av1NMask != 0)
+	}
+	if d.discardUnit {
+		return nil, true, nil
+	}
+
+	media, err := d.Unmarshal(payload)
+
+	return media, d.Y, err
+}
+
+// Reset discards incomplete temporal units and OBU fragments.
+func (d *AV1Depacketizer) Reset() {
+	d.unit = accessUnit{}
+	d.discardUnit = false
+	d.buffer = nil
+	d.Z, d.Y, d.N = false, false, false
 }
 
 func (d *AV1Depacketizer) appendOBUWithCalculatedSize(

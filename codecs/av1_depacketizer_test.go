@@ -4,8 +4,10 @@
 package codecs
 
 import (
+	"io"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/pion/rtp/v3/codecs/av1/obu"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -591,4 +593,65 @@ func TestAV1Depacketizer_fragmentAllocationGrowth(t *testing.T) {
 		}
 	})
 	assert.Less(t, allocations, float64(64))
+}
+
+func TestAV1DepacketizeTimestampBoundary(t *testing.T) {
+	var decoder AV1Depacketizer
+	decoder.SetZeroAllocation(true)
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+
+	require.NoError(t, decoder.Depacketize(mediaPacket(1, false, 0x60, 2, 0x30, 1, 0x30, 2), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(1, true, 0x10, 0x30, 3), emit))
+	require.Empty(t, units)
+
+	require.NoError(t, decoder.Depacketize(mediaPacket(2, false, 0x50, 0x30, 1), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(2, false, 0x10, 0x30, 2), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(2, true, 0x10, 0x30, 3), emit))
+	require.Empty(t, units)
+
+	require.NoError(t, decoder.Depacketize(mediaPacket(0xffffffff, false, 0x10, 0x30, 0x11), emit))
+	require.Empty(t, units)
+	require.NoError(t, decoder.Depacketize(mediaPacket(0, true, 0x10, 0x30, 0x22), emit))
+	require.Equal(t, []rtp.MediaUnit{
+		{Timestamp: 0xffffffff, Payload: []byte{0x32, 1, 0x11}},
+		{Timestamp: 0, Payload: []byte{0x32, 1, 0x22}},
+	}, units)
+
+	require.NoError(t, decoder.Depacketize(mediaPacket(10, false, 0x50, 0x30, 0x33), emit))
+	decoder.Reset()
+	require.NoError(t, decoder.Depacketize(mediaPacket(10, true, 0x90, 0x44), emit))
+	require.Len(t, units, 2)
+}
+
+func TestAV1DepacketizeFlush(t *testing.T) {
+	var decoder AV1Depacketizer
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	require.NoError(t, decoder.Depacketize(mediaPacket(1, false, 0x10, 0x30, 0x11), emit))
+	require.Empty(t, units)
+	require.NoError(t, decoder.Flush(emit))
+	require.NoError(t, decoder.Flush(emit))
+
+	require.NoError(t, decoder.Depacketize(mediaPacket(2, false, 0x10, 0x30, 0x22), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(2, false, 0x50, 0x30, 0x33), emit))
+	require.NoError(t, decoder.Flush(emit))
+	require.Equal(t, []rtp.MediaUnit{{Timestamp: 1, Payload: []byte{0x32, 1, 0x11}}}, units)
+}
+
+func TestAV1DepacketizeEmissionError(t *testing.T) {
+	depacketizer := &AV1Depacketizer{}
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	require.NoError(t, depacketizer.Depacketize(mediaPacket(10, false, 0x10, 0x30, 0x11), emit))
+	var calls int
+	err := depacketizer.Depacketize(mediaPacket(20, true, 0x10, 0x30, 0x22), func(rtp.MediaUnit) error {
+		calls++
+
+		return io.ErrClosedPipe
+	})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, 1, calls)
+	require.NoError(t, depacketizer.Depacketize(mediaPacket(30, true, 0x10, 0x30, 0x33), emit))
+	require.Equal(t, []rtp.MediaUnit{{Timestamp: 30, Payload: []byte{0x32, 1, 0x33}}}, units)
 }

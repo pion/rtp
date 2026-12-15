@@ -56,6 +56,62 @@ func resizeUint16Slice(s []uint16, desiredSize int) []uint16 {
 	return make([]uint16, desiredSize)
 }
 
+type accessUnit struct {
+	rtp.MediaUnit
+	fragmentPending bool
+}
+
+type accessUnitCodec interface {
+	decodeFragment(payload []byte) (media []byte, fragmentPending bool, err error)
+	Reset()
+}
+
+func (u *accessUnit) finish(codec accessUnitCodec, emit func(rtp.MediaUnit) error) error {
+	unit := u.MediaUnit
+	complete := !u.fragmentPending && len(unit.Payload) > 0
+	codec.Reset()
+	if complete {
+		return emit(unit)
+	}
+
+	return nil
+}
+
+func (u *accessUnit) push(packet *rtp.Packet, codec accessUnitCodec, emit func(rtp.MediaUnit) error) error {
+	if packet == nil {
+		return errNilPacket
+	}
+	if packet.Padding && len(packet.Payload) == 0 {
+		return nil
+	}
+
+	if packet.Timestamp != u.Timestamp {
+		if err := u.finish(codec, emit); err != nil {
+			return err
+		}
+	}
+
+	media, pending, err := codec.decodeFragment(packet.Payload)
+	if err != nil {
+		codec.Reset()
+
+		return err
+	}
+	u.Timestamp = packet.Timestamp
+	u.fragmentPending = pending
+	if len(u.Payload) == 0 {
+		u.Payload = media
+	} else {
+		u.Payload = append(u.Payload, media...)
+	}
+
+	if packet.Marker {
+		return u.finish(codec, emit)
+	}
+
+	return nil
+}
+
 // videoFrame assembles formats whose payload descriptor identifies frame starts.
 type videoFrame struct {
 	unit rtp.MediaUnit
@@ -162,4 +218,33 @@ func videoPayloadSize(dst []byte, sample rtp.MediaSample) (int, error) {
 	}
 
 	return min(len(dst), math.MaxUint16), nil
+}
+
+// videoWriter delays emission so only the final payload gets the marker bit.
+type videoWriter struct {
+	dst  []byte
+	emit func(rtp.PayloadFragment) error
+	n    int
+}
+
+func (w *videoWriter) next(n int) ([]byte, error) {
+	if n < 0 || n > len(w.dst) {
+		return nil, errPayloadBudget
+	}
+	if w.n > 0 {
+		if err := w.emit(rtp.PayloadFragment{Payload: w.dst[:w.n:w.n]}); err != nil {
+			return nil, err
+		}
+	}
+	w.n = n
+
+	return w.dst[:n:n], nil
+}
+
+func (w *videoWriter) finish() error {
+	if w.n == 0 {
+		return nil
+	}
+
+	return w.emit(rtp.PayloadFragment{Payload: w.dst[:w.n:w.n], Marker: true})
 }

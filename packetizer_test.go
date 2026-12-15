@@ -116,6 +116,7 @@ func TestPacketizeToRoundTrip(t *testing.T) {
 		{"Opus", &codecs.OpusPayloader{}, &codecs.OpusDepacketizer{}, []byte{0xf8, 0xff, 0xfe}},
 		{"VP8", &codecs.VP8Payloader{}, &codecs.VP8Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
 		{"VP9", &codecs.VP9Payloader{FlexibleMode: true}, &codecs.VP9Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
+		{"AV1", &codecs.AV1Payloader{}, &codecs.AV1Depacketizer{}, []byte{0x32, 5, 1, 2, 3, 4, 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &recordingStream{header: rtp.Header{Version: 2, SSRC: 42, Timestamp: 1234}}
