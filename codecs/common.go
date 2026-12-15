@@ -3,6 +3,8 @@
 
 package codecs
 
+import "github.com/pion/rtp/v3"
+
 func minInt(a, b int) int {
 	if a < b {
 		return a
@@ -48,4 +50,59 @@ func resizeUint16Slice(s []uint16, desiredSize int) []uint16 {
 	}
 
 	return make([]uint16, desiredSize)
+}
+
+type audioPayload struct{}
+
+// Depacketize emits the encoded audio at its RTP timestamp.
+func (*audioPayload) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	if packet == nil {
+		return errNilPacket
+	}
+	if len(packet.Payload) == 0 {
+		if packet.Padding {
+			return nil
+		}
+
+		return errShortPacket
+	}
+
+	return emit(rtp.MediaUnit{Payload: packet.Payload, Timestamp: packet.Timestamp})
+}
+
+// Reset starts a new stream. These payload formats buffer no partial packets.
+func (*audioPayload) Reset() {}
+
+// AudioMetadata can be supplied as rtp.MediaSample.Metadata for G.711, G.722
+// and Opus. Set TalkspurtStart on the first sample after suppressed silence
+// (RFC 3551 section 4.1). Without metadata the marker remains clear.
+type AudioMetadata struct {
+	TalkspurtStart bool
+}
+
+func packetizeAudioOctets(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	if len(dst) == 0 && len(sample.Payload) > 0 {
+		return errPayloadBudget
+	}
+	metadata, ok := sample.Metadata.(AudioMetadata)
+	if sample.Metadata != nil && !ok {
+		return errAudioMetadata
+	}
+	var offset uint32
+	for len(sample.Payload) > 0 {
+		size := copy(dst, sample.Payload)
+		err := emit(rtp.PayloadFragment{
+			Payload:         dst[:size:size],
+			Marker:          metadata.TalkspurtStart,
+			TimestampOffset: offset,
+		})
+		if err != nil {
+			return err
+		}
+		sample.Payload = sample.Payload[size:]
+		offset += uint32(size) //nolint:gosec // RTP timestamps wrap modulo 2^32.
+		metadata.TalkspurtStart = false
+	}
+
+	return nil
 }

@@ -4,9 +4,13 @@
 package codecs
 
 import (
+	"bytes"
+	"io"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCommon_Min(t *testing.T) {
@@ -241,4 +245,35 @@ func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 
 		assert.Equal(t, 0.0, allocs)
 	}
+}
+
+type fragmentCollector struct {
+	fragments []rtp.PayloadFragment
+	failOn    int
+}
+
+func (c *fragmentCollector) emit(fragment rtp.PayloadFragment) error {
+	if c.failOn == len(c.fragments)+1 {
+		return io.ErrClosedPipe
+	}
+	fragment.Payload = bytes.Clone(fragment.Payload)
+	c.fragments = append(c.fragments, fragment)
+
+	return nil
+}
+
+// packetizePayloads saves the emitted bytes for comparisons with test vectors.
+func packetizePayloads(tb testing.TB, payloader rtp.Payloader, mtu int, payload []byte) [][]byte {
+	tb.Helper()
+
+	var payloads [][]byte
+	sample := rtp.MediaSample{Payload: payload}
+	err := payloader.PacketizeTo(make([]byte, mtu), sample, func(fragment rtp.PayloadFragment) error {
+		payloads = append(payloads, bytes.Clone(fragment.Payload))
+
+		return nil
+	})
+	require.NoError(tb, err)
+
+	return payloads
 }
