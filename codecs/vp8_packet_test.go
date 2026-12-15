@@ -192,6 +192,60 @@ func TestVP8Payloader_PacketizeTo(t *testing.T) {
 	})
 }
 
+func TestVP8PacketizeToNonReference(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		enablePictureID bool
+		budget          int
+		want            []rtp.PayloadFragment
+	}{
+		{
+			name:   "WithoutPictureID",
+			budget: 2,
+			want: []rtp.PayloadFragment{
+				{Payload: []byte{0x30, 1}},
+				{Payload: []byte{0x20, 2}, Marker: true},
+				{Payload: []byte{0x10, 3}, Marker: true},
+			},
+		},
+		{
+			name:            "WithPictureID",
+			enablePictureID: true,
+			budget:          5,
+			want: []rtp.PayloadFragment{
+				{Payload: []byte{0xb0, 0x80, 0x80, 0, 1}},
+				{Payload: []byte{0xa0, 0x80, 0x80, 0, 2}, Marker: true},
+				{Payload: []byte{0x90, 0x80, 0x80, 1, 3}, Marker: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payloader := VP8Payloader{EnablePictureID: tc.enablePictureID}
+			dst := make([]byte, tc.budget)
+			var collector fragmentCollector
+			sample := rtp.MediaSample{Payload: []byte{1, 2}, Metadata: VP8Metadata{NonReference: true}}
+			require.NoError(t, payloader.PacketizeTo(dst, sample, collector.emit))
+			require.NoError(t, payloader.PacketizeTo(dst, rtp.MediaSample{Payload: []byte{3}}, collector.emit))
+			assert.Equal(t, tc.want, collector.fragments)
+		})
+	}
+}
+
+func TestVP8PacketizeToInvalidMetadata(t *testing.T) {
+	payloader := VP8Payloader{EnablePictureID: true}
+	var collector fragmentCollector
+	dst := make([]byte, 5)
+	sample := rtp.MediaSample{Payload: []byte{1}, Metadata: AudioMetadata{}}
+	require.ErrorIs(t, payloader.PacketizeTo(dst, sample, collector.emit), errVP8Metadata)
+	require.Empty(t, collector.fragments)
+
+	// Invalid metadata must not consume a picture ID.
+	sample.Metadata = VP8Metadata{}
+	require.NoError(t, payloader.PacketizeTo(dst, sample, collector.emit))
+	require.Len(t, collector.fragments, 1)
+	assert.Equal(t, []byte{0x90, 0x80, 0x80, 0, 1}, collector.fragments[0].Payload)
+}
+
 func TestVP8IsPartitionHead(t *testing.T) {
 	vp8 := &VP8Packet{}
 	t.Run("SmallPacket", func(t *testing.T) {

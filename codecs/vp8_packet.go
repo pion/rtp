@@ -5,9 +5,17 @@ package codecs
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/pion/rtp/v3"
 )
+
+// VP8Metadata can be supplied as rtp.MediaSample.Metadata for one VP8 frame.
+// Set NonReference when no other frame depends on this frame. This sets the
+// N bit on every fragment (RFC 7741 section 4.2). By default N is clear.
+type VP8Metadata struct {
+	NonReference bool
+}
 
 // VP8Payloader payloads VP8 packets.
 type VP8Payloader struct {
@@ -21,9 +29,12 @@ const (
 
 // PacketizeTo writes one VP8 frame, marking its last packet.
 func (p *VP8Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
-	size, err := videoPayloadSize(dst, sample)
-	if err != nil || len(sample.Payload) == 0 {
-		return err
+	metadata, ok := sample.Metadata.(VP8Metadata)
+	if sample.Metadata != nil && !ok {
+		return errVP8Metadata
+	}
+	if len(sample.Payload) == 0 {
+		return nil
 	}
 
 	/*
@@ -51,12 +62,16 @@ func (p *VP8Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func
 	// does not change and SFUs can rewrite the PictureID in place.
 	header := [vp8HeaderSize + 3]byte{0x10} // S
 	headerSize := vp8HeaderSize
+	if metadata.NonReference {
+		header[0] |= 0x20 // N
+	}
 	if p.EnablePictureID {
 		headerSize = len(header)
 		header[0] |= 0x80 // X
 		header[1] = 0x80  // I
 		binary.BigEndian.PutUint16(header[2:], 0x8000|p.pictureID)
 	}
+	size := min(len(dst), math.MaxUint16)
 	if size <= headerSize {
 		return errPayloadBudget
 	}
