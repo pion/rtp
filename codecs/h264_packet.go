@@ -77,6 +77,8 @@ func nalus(data []byte) iter.Seq[[]byte] {
 }
 
 // PacketizeTo sends one H.264 access unit, marking its last packet.
+// A cached parameter set stays pending until emit accepts its last fragment
+// or a newer set replaces it. A partially sent set restarts from the beginning.
 func (p *H264Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
 	size, err := videoPayloadSize(dst, sample)
 	if err != nil {
@@ -151,25 +153,41 @@ func (p *H264Payloader) writeParameterSets(writer *videoWriter) error {
 		return nil
 	}
 
-	sets := [2][]byte{p.spsNalu, p.ppsNalu}
+	// Another NAL unit follows these sets. Emit them without a marker
+	// before removing each successfully sent set from the cache.
 	size := stapaHeaderSize + 2*stapaNALULengthSize + payloadSize
 	if p.spsNalu != nil && p.ppsNalu != nil && size <= len(writer.dst) {
-		stap, err := writer.next(size)
-		if err != nil {
+		return p.writeSTAPA(writer, size)
+	}
+	for _, set := range [2]*[]byte{&p.spsNalu, &p.ppsNalu} {
+		if *set == nil {
+			continue
+		}
+		if err := writeH264NALU(writer, *set); err != nil {
 			return err
 		}
-		stap[0] = outputStapAHeader
-		stap = stap[:stapaHeaderSize]
-		for _, parameterSet := range sets {
-			stap = binary.BigEndian.AppendUint16(stap, uint16(len(parameterSet))) //nolint:gosec // Fits in dst.
-			stap = append(stap, parameterSet...)
+		if err := writer.flush(); err != nil {
+			return err
 		}
-	} else {
-		for _, parameterSet := range sets {
-			if err := writeH264NALU(writer, parameterSet); err != nil {
-				return err
-			}
-		}
+		*set = nil
+	}
+
+	return nil
+}
+
+func (p *H264Payloader) writeSTAPA(writer *videoWriter, size int) error {
+	stap, err := writer.next(size)
+	if err != nil {
+		return err
+	}
+	stap[0] = outputStapAHeader
+	stap = stap[:stapaHeaderSize]
+	for _, set := range [2][]byte{p.spsNalu, p.ppsNalu} {
+		stap = binary.BigEndian.AppendUint16(stap, uint16(len(set))) //nolint:gosec // Fits in dst.
+		stap = append(stap, set...)
+	}
+	if err := writer.flush(); err != nil {
+		return err
 	}
 	p.spsNalu, p.ppsNalu = nil, nil
 

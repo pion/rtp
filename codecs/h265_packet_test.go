@@ -1420,6 +1420,52 @@ func TestH265PacketizeToPendingParameterSetBudget(t *testing.T) {
 	assert.Equal(t, []rtp.PayloadFragment{{Payload: vps}, {Payload: sample.Payload, Marker: true}}, collector.fragments)
 }
 
+func TestH265PacketizeToParameterSetEmitError(t *testing.T) {
+	vps := []byte{0x40, 1, 0}
+	pps := []byte{0x44, 1, 0x80}
+	idr := []byte{0x26, 1, 6}
+	for _, tc := range []struct {
+		name   string
+		budget int
+		failOn int
+		retry  [][]byte
+	}{
+		{"FinalAggregate", 32, 1, [][]byte{vps, pps, idr}},
+		{"BeforeIDR", 12, 1, [][]byte{vps, pps, idr}},
+		{"AfterAggregate", 12, 2, [][]byte{idr}},
+		{"AfterVPS", 4, 2, [][]byte{pps, idr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payloader H265Payloader
+			for _, set := range [][]byte{vps, pps} {
+				require.Empty(t, packetizePayloads(t, &payloader, tc.budget, set))
+			}
+
+			collector := fragmentCollector{failOn: tc.failOn}
+			err := payloader.PacketizeTo(make([]byte, tc.budget), rtp.MediaSample{Payload: idr}, collector.emit)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			require.Equal(t, tc.retry, packetizePayloads(t, &payloader, 4, idr))
+		})
+	}
+}
+
+func TestH265PacketizeToUpdatedSetBeforeEmit(t *testing.T) {
+	vps := []byte{0x40, 1, 1}
+	updated := []byte{0x40, 1, 2}
+	idr := []byte{0x26, 1, 6}
+	sample := rtp.MediaSample{Payload: createTestH265AnnexB(vps, idr, updated)}
+	for _, emitErr := range []error{nil, io.ErrClosedPipe} {
+		var payloader H265Payloader
+		err := payloader.PacketizeTo(make([]byte, 16), sample, func(fragment rtp.PayloadFragment) error {
+			assertH265AggregationPayload(t, fragment.Payload, vps, idr)
+
+			return emitErr
+		})
+		require.ErrorIs(t, err, emitErr)
+		require.Equal(t, [][]byte{updated, idr}, packetizePayloads(t, &payloader, 4, idr))
+	}
+}
+
 func TestH265PacketizeToAccessUnit(t *testing.T) {
 	var payloader H265Payloader
 	var collector fragmentCollector

@@ -292,6 +292,29 @@ func (c *fragmentCollector) emit(fragment rtp.PayloadFragment) error {
 	return nil
 }
 
+func TestPacketizeToFragmentedParameterSetRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		payloader rtp.Payloader
+		set, idr  []byte
+	}{
+		{"H264", &H264Payloader{}, []byte{0x67, 1, 2, 3, 4}, []byte{0x65, 5}},
+		{"H265", &H265Payloader{}, []byte{0x40, 1, 2, 3, 4}, []byte{0x26, 1, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Empty(t, packetizePayloads(t, tc.payloader, 4, tc.set))
+			// The first fragment succeeded, but the set is still incomplete.
+			collector := fragmentCollector{failOn: 2}
+			err := tc.payloader.PacketizeTo(make([]byte, 4), rtp.MediaSample{Payload: tc.idr}, collector.emit)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			require.Len(t, collector.fragments, 1)
+
+			retry := packetizePayloads(t, tc.payloader, len(tc.set), tc.idr)
+			require.Equal(t, [][]byte{tc.set, tc.idr}, retry)
+		})
+	}
+}
+
 // packetizePayloads saves the emitted bytes for comparisons with test vectors.
 func packetizePayloads(tb testing.TB, payloader rtp.Payloader, mtu int, payload []byte) [][]byte {
 	tb.Helper()

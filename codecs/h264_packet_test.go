@@ -351,3 +351,32 @@ func TestH264PacketizeToPendingSetsAfterWriteError(t *testing.T) {
 		{Payload: []byte{0x65, 5}, Marker: true},
 	}, collector.fragments)
 }
+
+func TestH264PacketizeToParameterSetEmitError(t *testing.T) {
+	sps := []byte{0x67, 2}
+	pps := []byte{0x68, 3}
+	idr := []byte{0x65, 4}
+	stap := []byte{0x78, 0, 2, 0x67, 2, 0, 2, 0x68, 3}
+	for _, tc := range []struct {
+		name   string
+		budget int
+		failOn int
+		retry  [][]byte
+	}{
+		{"STAP-A", 16, 1, [][]byte{stap, idr}},
+		{"AfterSTAP-A", 16, 2, [][]byte{idr}},
+		{"AfterSPS", 4, 2, [][]byte{pps, idr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payloader H264Payloader
+			for _, set := range [][]byte{sps, pps} {
+				require.Empty(t, packetizePayloads(t, &payloader, tc.budget, set))
+			}
+
+			collector := fragmentCollector{failOn: tc.failOn}
+			err := payloader.PacketizeTo(make([]byte, tc.budget), rtp.MediaSample{Payload: idr}, collector.emit)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			require.Equal(t, tc.retry, packetizePayloads(t, &payloader, tc.budget, idr))
+		})
+	}
+}

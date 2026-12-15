@@ -1694,6 +1694,7 @@ type h265ParamSetEntry struct {
 // ordered by the latest occurrence of each parameter set in the bitstream.
 type h265ParamSetCache struct {
 	entries []h265ParamSetEntry
+	queued  int // Prefix of entries included in the writer's pending payload.
 }
 
 // H265Payloader payloads H265 packets.
@@ -1723,6 +1724,10 @@ func newH265ParamSetCache() *h265ParamSetCache {
 func (c *h265ParamSetCache) add(typ uint8, id uint32, packet h265SingleNALUnitPacket) {
 	for i := range c.entries {
 		if c.entries[i].typ == typ && c.entries[i].id == id {
+			if i < c.queued {
+				// The newer set must survive emission of the older one.
+				c.queued--
+			}
 			copy(c.entries[i:], c.entries[i+1:])
 			c.entries = c.entries[:len(c.entries)-1]
 
@@ -1745,6 +1750,9 @@ func (p *H265Payloader) cacheParameterSet(typ uint8, id uint32, packet h265Singl
 }
 
 // PacketizeTo sends one H.265 access unit, marking its last packet.
+// A cached parameter set stays pending until emit accepts its last fragment
+// or a newer set with the same ID replaces it. A partially sent set restarts
+// from the beginning.
 func (p *H265Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
 	size, err := videoPayloadSize(dst, sample)
 	if err != nil {
@@ -1765,6 +1773,22 @@ func (p *H265Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit fun
 	return p.packetize(dst[:size:size], sample.Payload, emit)
 }
 
+// Both next and finish emit the pending packet, which can contain parameter
+// sets alongside a slice. Only discard sets accepted by the callback.
+func (p *H265Payloader) completeParameterSets(err error) {
+	cache := p.cache
+	if cache == nil || cache.queued == 0 {
+		return
+	}
+	if err == nil {
+		cache.entries = cache.entries[cache.queued:]
+	}
+	cache.queued = 0
+	if len(cache.entries) == 0 {
+		p.cache = nil
+	}
+}
+
 func (p *H265Payloader) packetize(dst, payload []byte, emit func(rtp.PayloadFragment) error) error {
 	writer := videoWriter{dst: dst, emit: emit}
 	for nalu := range nalus(payload) {
@@ -1781,7 +1805,10 @@ func (p *H265Payloader) packetize(dst, payload []byte, emit func(rtp.PayloadFrag
 		}
 	}
 
-	return writer.finish()
+	err := writer.finish()
+	p.completeParameterSets(err)
+
+	return err
 }
 
 func h265ParameterSetID(packet h265SingleNALUnitPacket) (uint32, bool) {
@@ -1807,7 +1834,7 @@ func (p *H265Payloader) writeNALU(writer *videoWriter, packet h265SingleNALUnitP
 	if p.SkipAggregation {
 		p.cache = nil
 
-		return writeH265NALU(writer, packet, false)
+		return p.writePacket(writer, packet)
 	}
 
 	typ := packet.payloadHeader.Type()
@@ -1820,23 +1847,25 @@ func (p *H265Payloader) writeNALU(writer *videoWriter, packet h265SingleNALUnitP
 		return nil
 	}
 
-	if p.cache != nil {
-		for _, entry := range p.cache.entries {
-			if err := writeH265NALU(writer, entry.packet, true); err != nil {
+	if cache := p.cache; cache != nil {
+		// Starting a new packet can consume the queued prefix.
+		for cache.queued < len(cache.entries) {
+			if err := p.writePacket(writer, cache.entries[cache.queued].packet); err != nil {
 				return err
 			}
+			cache.queued++
 		}
-		p.cache = nil
 	}
 
-	return writeH265NALU(writer, packet, true)
+	return p.writePacket(writer, packet)
 }
 
-func writeH265NALU(writer *videoWriter, packet h265SingleNALUnitPacket, aggregate bool) error {
+func (p *H265Payloader) writePacket(writer *videoWriter, packet h265SingleNALUnitPacket) error {
 	size := packet.wireSize()
 	if size > len(writer.dst) {
 		return fragmentH265NALU(len(writer.dst), &packet, func(fragment h265FragmentationPacket) error {
 			out, err := writer.next(h265NaluHeaderSize + h265FragmentationUnitHeaderSize + len(fragment.payload))
+			p.completeParameterSets(err)
 			if err != nil {
 				return err
 			}
@@ -1846,7 +1875,7 @@ func writeH265NALU(writer *videoWriter, packet h265SingleNALUnitPacket, aggregat
 		})
 	}
 
-	if aggregate && len(packet.payload) > 0 && writer.n > h265NaluHeaderSize {
+	if !p.SkipAggregation && len(packet.payload) > 0 && writer.n > h265NaluHeaderSize {
 		first := H265NALUHeader(binary.BigEndian.Uint16(writer.dst))
 		if !first.IsFragmentationUnit() && writer.appendAggregationUnit(uint16(packet.payloadHeader), packet.payload, first.IsAggregationPacket()) {
 			header := h265AggregationHeader(first, packet.payloadHeader)
@@ -1857,6 +1886,7 @@ func writeH265NALU(writer *videoWriter, packet h265SingleNALUnitPacket, aggregat
 	}
 
 	out, err := writer.next(size)
+	p.completeParameterSets(err)
 	if err != nil {
 		return err
 	}

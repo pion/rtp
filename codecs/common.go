@@ -242,6 +242,13 @@ func (w *videoWriter) next(n int) ([]byte, error) {
 	return w.dst[:n:n], nil
 }
 
+// flush sends a known non-final payload and leaves no payload pending.
+func (w *videoWriter) flush() error {
+	_, err := w.next(0)
+
+	return err
+}
+
 func (w *videoWriter) finish() error {
 	if w.n == 0 {
 		return nil
