@@ -6,6 +6,7 @@ package codecs
 import (
 	"bytes"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/pion/rtp/v3"
@@ -244,6 +245,19 @@ func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 		})
 
 		assert.Equal(t, 0.0, allocs)
+	}
+}
+
+func mediaPacket(timestamp uint32, marker bool, payload ...byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Timestamp: timestamp, Marker: marker}, Payload: payload}
+}
+
+func collectUnits(units *[]rtp.MediaUnit) func(rtp.MediaUnit) error {
+	return func(unit rtp.MediaUnit) error {
+		unit.Payload = slices.Clone(unit.Payload)
+		*units = append(*units, unit)
+
+		return nil
 	}
 }
 
