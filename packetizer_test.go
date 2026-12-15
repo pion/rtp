@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/rtp/codecs"
+	"github.com/pion/rtp/v3/codecs"
 	"github.com/stretchr/testify/assert"
 )
 

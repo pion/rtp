@@ -11,8 +11,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs"
 )
 
 func readThread() int {

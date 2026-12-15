@@ -6,7 +6,7 @@ package codecs
 import (
 	"testing"
 
-	"github.com/pion/rtp/codecs/av1/obu"
+	"github.com/pion/rtp/v3/codecs/av1/obu"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

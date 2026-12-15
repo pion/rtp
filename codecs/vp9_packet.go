@@ -5,7 +5,7 @@ package codecs
 
 import (
 	"github.com/pion/randutil"
-	"github.com/pion/rtp/codecs/vp9"
+	"github.com/pion/rtp/v3/codecs/vp9"
 )
 
 // Use global random generator to properly seed by crypto grade random.
