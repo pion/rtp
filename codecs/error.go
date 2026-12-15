@@ -12,6 +12,7 @@ import (
 var (
 	errPayloadBudget        = fmt.Errorf("RTP payload budget too small: %w", io.ErrShortBuffer)
 	errAudioMetadata        = errors.New("sample metadata must be codecs.AudioMetadata")
+	errVP8Metadata          = errors.New("sample metadata must be codecs.VP8Metadata")
 	errShortPacket          = errors.New("packet is not large enough")
 	errNilPacket            = errors.New("invalid nil packet")
 	errTooManyPDiff         = errors.New("too many PDiff")

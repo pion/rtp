@@ -52,6 +52,47 @@ func resizeUint16Slice(s []uint16, desiredSize int) []uint16 {
 	return make([]uint16, desiredSize)
 }
 
+// videoFrame assembles formats whose payload descriptor identifies frame starts.
+type videoFrame struct {
+	unit rtp.MediaUnit
+	open bool
+}
+
+func (f *videoFrame) append(timestamp uint32, payload []byte, start, end bool, emit func(rtp.MediaUnit) error) error {
+	if len(payload) == 0 {
+		f.Reset()
+
+		return errShortPacket
+	}
+	if start {
+		f.unit = rtp.MediaUnit{Timestamp: timestamp}
+		f.open = true
+	}
+	if !f.open || timestamp != f.unit.Timestamp {
+		f.Reset()
+
+		return nil
+	}
+	if end && len(f.unit.Payload) == 0 {
+		f.unit.Payload = payload // borrowed for this callback
+	} else {
+		f.unit.Payload = append(f.unit.Payload, payload...)
+	}
+	if end {
+		unit := f.unit
+		f.Reset()
+
+		return emit(unit)
+	}
+
+	return nil
+}
+
+// Reset discards the incomplete frame.
+func (f *videoFrame) Reset() {
+	*f = videoFrame{}
+}
+
 type audioPayload struct{}
 
 // Depacketize emits the encoded audio at its RTP timestamp.
