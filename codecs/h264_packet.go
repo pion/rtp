@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"slices"
 )
 
@@ -42,6 +43,37 @@ var (
 	naluStartCode       = []byte{0x00, 0x00, 0x01}
 	annexbNALUStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 )
+
+// nalus yields NAL units separated by three- or four-byte Annex B start codes.
+// A buffer without a start code represents one NAL unit.
+func nalus(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		payload := data
+		start := bytes.Index(payload, naluStartCode)
+		if start == -1 {
+			yield(payload)
+
+			return
+		}
+
+		for {
+			payload = payload[start+len(naluStartCode):]
+			start = bytes.Index(payload, naluStartCode)
+			if start == -1 {
+				yield(payload)
+
+				return
+			}
+			end := start
+			if end > 0 && payload[end-1] == 0 {
+				end--
+			}
+			if !yield(payload[:end]) {
+				return
+			}
+		}
+	}
+}
 
 func emitNalus(nals []byte, emit func([]byte)) {
 	// look for 3-byte NALU start code

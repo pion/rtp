@@ -261,6 +261,22 @@ func collectUnits(units *[]rtp.MediaUnit) func(rtp.MediaUnit) error {
 	}
 }
 
+func testRetainedNALFragments(t *testing.T, decoder rtp.Depacketizer, header, nalu []byte) {
+	t.Helper()
+
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	pkt := mediaPacket(90, false, header...)
+	pkt.Payload = append(pkt.Payload, 0x81, 1)
+	require.NoError(t, decoder.Depacketize(pkt, emit))
+	pkt.Payload[2], pkt.Payload[3] = 0x41, 2
+	pkt.Marker = true
+	require.NoError(t, decoder.Depacketize(pkt, emit))
+	require.Equal(t, []rtp.MediaUnit{{
+		Payload: append([]byte{0, 0, 0, 1}, append(nalu, 1, 2)...), Timestamp: 90,
+	}}, units)
+}
+
 type fragmentCollector struct {
 	fragments []rtp.PayloadFragment
 	failOn    int

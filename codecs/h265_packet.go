@@ -7,6 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+
+	"github.com/pion/rtp/v3"
 )
 
 //
@@ -400,44 +403,15 @@ func parseH265AggregationPacket(buf []byte, withDONL bool) (*h265AggregationPack
 	return &packet, nil
 }
 
-// returns whether this NALU can even fit inside an AP with another NALU.
-func canAggregateH265(mtu uint16, packet *h265SingleNALUnitPacket) bool {
-	// must leave enough space for the AP header, optionally its DONL field, 2 length headers, a 2nd AU's header
-	// and a second packet's DOND field
-	return packet.wireSize()+(h265AggregatedPacketLengthSize*2)+h265NaluHeaderSize+1 <= int(mtu)
-}
-
-// returns whether inserting a new packet will make this list of packets too big to aggregate within the MTU.
-func shouldAggregateH265Now(mtu uint16, packets []h265SingleNALUnitPacket, newPacket h265SingleNALUnitPacket) bool {
-	if len(packets) < 1 {
-		return false
+func h265AggregationHeader(first, next H265NALUHeader) H265NALUHeader {
+	header := H265NALUHeader(h265NaluAggregationPacketType << 9)
+	if first.F() || next.F() {
+		header |= 1 << 15
 	}
-	// AP header + each AU's size field
-	totalSize := h265NaluHeaderSize + ((len(packets) + 1) * h265AggregatedPacketLengthSize)
-	hasDonl := packets[0].donl != nil
-	// first AU's DONL field
-	if hasDonl {
-		totalSize += 2
-	}
+	header |= H265NALUHeader(min(first.LayerID(), next.LayerID())) << 3
+	header |= H265NALUHeader(min(first.TID(), next.TID()))
 
-	if hasDonl && newPacket.donl == nil {
-		return true
-	}
-
-	for _, p := range packets {
-		totalSize += p.wireSize()
-		// individual AUs have their DONL fields replaced with DOND (1 byte)
-		if hasDonl {
-			totalSize -= 1
-		}
-	}
-
-	totalSize += newPacket.wireSize()
-	if hasDonl {
-		totalSize -= 1
-	}
-
-	return totalSize > int(mtu)
+	return header
 }
 
 // Reference: https://datatracker.ietf.org/doc/html/rfc7798#section-4.4.2
@@ -457,18 +431,12 @@ func newH265AggregationPacket(packets []h265SingleNALUnitPacket) (*h265Aggregati
 		aggrDonl = &aggrDonlVal
 	}
 
-	header := uint16(0)
-	header |= h265NaluAggregationPacketType << 9
-
 	firstPacket := packets[0]
 	if firstPacket.wireSize() > int(h265AggregatedPacketMaxSize) {
 		return nil, errPacketTooLarge
 	}
 
-	fBit := firstPacket.payloadHeader.F()
-	layerID := firstPacket.payloadHeader.LayerID()
-	tid := firstPacket.payloadHeader.TID()
-
+	header := firstPacket.payloadHeader
 	payload := make([]byte, 0)
 
 	lastDonl := packets[0].donl
@@ -497,17 +465,7 @@ func newH265AggregationPacket(packets []h265SingleNALUnitPacket) (*h265Aggregati
 			return nil, errPacketTooLarge
 		}
 
-		if packet.payloadHeader.F() {
-			fBit = true
-		}
-		pLayerID := packet.payloadHeader.LayerID()
-		if pLayerID < layerID {
-			layerID = pLayerID
-		}
-		pTid := packet.payloadHeader.TID()
-		if pTid < tid {
-			tid = pTid
-		}
+		header = h265AggregationHeader(header, packet.payloadHeader)
 
 		// nolint: gosec // Already checked for max size
 		payload = binary.BigEndian.AppendUint16(payload, uint16(packet.wireSize()))
@@ -515,15 +473,8 @@ func newH265AggregationPacket(packets []h265SingleNALUnitPacket) (*h265Aggregati
 		payload = packet.serialize(payload)
 	}
 
-	header |= uint16(tid)
-	header |= uint16(layerID) << 3
-
-	if fBit {
-		header |= uint16(0b1) << 15
-	}
-
 	packet := h265AggregationPacket{
-		H265NALUHeader(header),
+		header,
 		aggrDonl,
 		payload,
 	}
@@ -935,63 +886,51 @@ func rebuildH265FragmentationPacketHeader(
 	return H265NALUHeader((uint16(payloadHeader) & typeMask) | (uint16(origType) << 9))
 }
 
-// Splits a H265SingleNALUnitPacket into many FU packets.
-//
-// Errors if the packet would result in a single FU packet.
-//
-// The P bit is not set in any case.
 func newH265FragmentationPackets(mtu uint16, packet *h265SingleNALUnitPacket) ([]h265FragmentationPacket, error) {
+	var packets []h265FragmentationPacket
+	err := fragmentH265NALU(int(mtu), packet, func(fragment h265FragmentationPacket) error {
+		packets = append(packets, fragment)
+
+		return nil
+	})
+
+	return packets, err
+}
+
+// fragmentH265NALU splits a NAL unit into at least two consecutive FUs.
+func fragmentH265NALU(mtu int, packet *h265SingleNALUnitPacket, emit func(h265FragmentationPacket) error) error {
 	if packet == nil {
-		return nil, errNilPacket
+		return errNilPacket
 	}
-
-	// size of Header, FU header and (optionally) the DONL
-	overheadSize := 3
+	sliceSize := mtu - h265NaluHeaderSize - h265FragmentationUnitHeaderSize
 	if packet.donl != nil {
-		overheadSize += 2
+		sliceSize -= h265NaluDonlSize
 	}
-
-	sliceSize := int(mtu) - overheadSize
-
+	if sliceSize <= 0 {
+		return errPayloadBudget
+	}
 	if len(packet.payload) <= sliceSize {
-		return nil, errShortPacket
+		return errShortPacket
 	}
 
-	packets := make([]h265FragmentationPacket, 0)
 	header := newH265FragmentationPacketHeader(packet.payloadHeader)
-
-	fuPayload := packet.payload
-
-	firstPacket := h265FragmentationPacket{
-		payloadHeader: header,
-		fuHeader:      newH265FragmentationUnitHeader(packet.payloadHeader, true, false),
-		donl:          packet.donl,
-		payload:       fuPayload[:sliceSize],
-	}
-	packets = append(packets, firstPacket)
-	fuPayload = fuPayload[sliceSize:]
-
-	for len(fuPayload) > sliceSize {
-		p := h265FragmentationPacket{
+	for offset := 0; offset < len(packet.payload); {
+		end := offset + min(sliceSize, len(packet.payload)-offset)
+		fragment := h265FragmentationPacket{
 			payloadHeader: header,
-			fuHeader:      newH265FragmentationUnitHeader(packet.payloadHeader, false, false),
-			donl:          nil,
-			payload:       fuPayload[:sliceSize],
+			fuHeader:      newH265FragmentationUnitHeader(packet.payloadHeader, offset == 0, end == len(packet.payload)),
+			payload:       packet.payload[offset:end],
 		}
-		packets = append(packets, p)
-
-		fuPayload = fuPayload[sliceSize:]
+		if offset == 0 {
+			fragment.donl = packet.donl
+		}
+		if err := emit(fragment); err != nil {
+			return err
+		}
+		offset = end
 	}
 
-	lastPacket := h265FragmentationPacket{
-		payloadHeader: header,
-		fuHeader:      newH265FragmentationUnitHeader(packet.payloadHeader, false, true),
-		donl:          nil,
-		payload:       fuPayload,
-	}
-	packets = append(packets, lastPacket)
-
-	return packets, nil
+	return nil
 }
 
 func rebuildH265FragmentationPackets(packets []h265FragmentationPacket) (*h265SingleNALUnitPacket, error) {
@@ -1549,10 +1488,28 @@ var (
 
 // H265Depacketizer unmarshals an H265 RTP stream into an Annex-B one.
 type H265Depacketizer struct {
+	unit     accessUnit
 	hasDonl  bool
 	partials []h265FragmentationPacket
 
 	videoDepacketizer
+}
+
+// Depacketize consumes an ordered RTP packet and emits complete Annex B access units.
+func (d *H265Depacketizer) Depacketize(packet *rtp.Packet, emit func(rtp.MediaUnit) error) error {
+	return d.unit.push(packet, d, emit)
+}
+
+func (d *H265Depacketizer) decodeFragment(payload []byte) ([]byte, bool, error) {
+	media, err := d.Unmarshal(payload)
+
+	return media, len(d.partials) != 0, err
+}
+
+// Reset discards incomplete H.265 access units and NAL fragments.
+func (d *H265Depacketizer) Reset() {
+	d.unit = accessUnit{}
+	d.partials = nil
 }
 
 func (d *H265Depacketizer) handleSingleUnit(output []byte, single h265SingleNALUnitPacket) []byte {
@@ -1600,6 +1557,7 @@ func (d *H265Depacketizer) handleFragmentationUnit(output []byte, fragment h265F
 			return nil, errExpectFragmentationStartUnit
 		}
 
+		fragment.payload = slices.Clone(fragment.payload)
 		d.partials = append(d.partials, fragment)
 
 		return nil, nil
@@ -1740,8 +1698,6 @@ type h265ParamSetCache struct {
 
 // H265Payloader payloads H265 packets.
 type H265Payloader struct {
-	// Deprecated: Has no effect.
-	AddDONL bool
 	// SkipAggregation disables H265 aggregation packets.
 	SkipAggregation bool
 
@@ -1778,14 +1734,6 @@ func (c *h265ParamSetCache) add(typ uint8, id uint32, packet h265SingleNALUnitPa
 	c.entries = append(c.entries, entry)
 }
 
-func (c *h265ParamSetCache) appendPackets(packets []h265SingleNALUnitPacket) []h265SingleNALUnitPacket {
-	for _, entry := range c.entries {
-		packets = append(packets, entry.packet)
-	}
-
-	return packets
-}
-
 func (p *H265Payloader) cacheParameterSet(typ uint8, id uint32, packet h265SingleNALUnitPacket) {
 	if p.cache == nil {
 		p.cache = newH265ParamSetCache()
@@ -1796,142 +1744,125 @@ func (p *H265Payloader) cacheParameterSet(typ uint8, id uint32, packet h265Singl
 	p.cache.add(typ, id, packet)
 }
 
-// Payload fragments a H265 packet across one or more byte arrays.
-func (p *H265Payloader) Payload(mtu uint16, payload []byte) [][]byte { // nolint:cyclop,gocognit,gocyclo
-	// SampleBuilder reuses the payload buffer so this is required
-	tmp := make([]byte, len(payload))
-	copy(tmp, payload)
-	payload = tmp
-
-	var payloads [][]byte
-	naluBuffer := make([]h265SingleNALUnitPacket, 0)
-
-	flushBuffer := func() {
-		switch len(naluBuffer) {
-		case 0:
-			return
-		case 1:
-			packetized := naluBuffer[0].serialize(make([]byte, 0, naluBuffer[0].wireSize()))
-			naluBuffer = naluBuffer[:0]
-			payloads = append(payloads, packetized)
-		default:
-			aggrPacket, err := newH265AggregationPacket(naluBuffer)
-			naluBuffer = naluBuffer[:0]
-			if err != nil {
-				return
-			}
-			packetized := aggrPacket.serialize(make([]byte, 0))
-			payloads = append(payloads, packetized)
-		}
+// PacketizeTo sends one H.265 access unit, marking its last packet.
+func (p *H265Payloader) PacketizeTo(dst []byte, sample rtp.MediaSample, emit func(rtp.PayloadFragment) error) error {
+	size, err := videoPayloadSize(dst, sample)
+	if err != nil {
+		return err
 	}
-	fragmentAndAppend := func(packet *h265SingleNALUnitPacket) {
-		fragments, err := newH265FragmentationPackets(mtu, packet)
-		if err != nil {
-			return
-		}
-		for _, fragment := range fragments {
-			payloads = append(payloads, fragment.serialize(make([]byte, 0)))
-		}
-	}
-	emitNalus(payload, func(nalu []byte) {
-		if len(nalu) < h265NaluHeaderSize {
-			return
-		}
-
-		header := H265NALUHeader(binary.BigEndian.Uint16(nalu[0:2]))
-
-		if header.IsAggregationPacket() ||
-			header.IsFragmentationUnit() ||
-			header.IsPACIPacket() {
-			return
-		}
-
-		packet := h265SingleNALUnitPacket{
-			header,
-			nil,
-			nalu[2:],
-		}
-
-		if p.SkipAggregation {
-			p.cache = nil
-			if len(nalu) > int(mtu) {
-				flushBuffer()
-				fragments, err := newH265FragmentationPackets(mtu, &packet)
-				if err != nil {
-					return
-				}
-				for _, fragment := range fragments {
-					payloads = append(payloads, fragment.serialize(make([]byte, 0)))
-				}
-			} else {
-				payloads = append(payloads, nalu)
-			}
-
-			return
-		}
-		switch header.Type() {
-		case h265NaluVpsType:
-			if id, ok := h265VpsID(packet.payload); ok && id < h265MaxVpsCount {
-				p.cacheParameterSet(header.Type(), id, packet)
-
-				return
-			}
-		case h265NaluSpsType:
-			if id, ok := h265SpsID(header.LayerID(), packet.payload); ok && id < h265MaxSpsCount {
-				p.cacheParameterSet(header.Type(), id, packet)
-
-				return
-			}
-		case h265NaluPpsType:
-			if id, ok := h265PpsID(packet.payload); ok && id < h265MaxPpsCount {
-				p.cacheParameterSet(header.Type(), id, packet)
-
-				return
-			}
-		case h265NaluAudType, h265NaluFillerType:
-			return
-		}
-
-		pendingNalus := make([]h265SingleNALUnitPacket, 0, 4)
+	// When a FU cannot fit, validate all pending parameter sets and NAL
+	// units before emitting any of them or modifying the cache.
+	if size <= h265NaluHeaderSize+h265FragmentationUnitHeaderSize {
+		probe := *p
 		if p.cache != nil {
-			pendingNalus = make([]h265SingleNALUnitPacket, 0, len(p.cache.entries)+1)
-			pendingNalus = p.cache.appendPackets(pendingNalus)
-			p.cache = nil
+			probe.cache = &h265ParamSetCache{entries: slices.Clone(p.cache.entries)}
 		}
+		if err = probe.packetize(dst, sample.Payload, func(rtp.PayloadFragment) error { return nil }); err != nil {
+			return err
+		}
+	}
 
-		pendingNalus = append(pendingNalus, packet)
-		for _, pending := range pendingNalus {
-			if pending.wireSize() > int(mtu) {
-				flushBuffer()
-				fragmentAndAppend(&pending)
+	return p.packetize(dst[:size:size], sample.Payload, emit)
+}
 
-				continue
-			}
-			if pending.wireSize() <= h265NaluHeaderSize {
-				flushBuffer()
-				payloads = append(payloads, pending.serialize(make([]byte, 0, pending.wireSize())))
+func (p *H265Payloader) packetize(dst, payload []byte, emit func(rtp.PayloadFragment) error) error {
+	writer := videoWriter{dst: dst, emit: emit}
+	for nalu := range nalus(payload) {
+		if len(nalu) < h265NaluHeaderSize {
+			continue
+		}
+		header := H265NALUHeader(binary.BigEndian.Uint16(nalu))
+		if header.IsAggregationPacket() || header.IsFragmentationUnit() || header.IsPACIPacket() {
+			continue
+		}
+		packet := h265SingleNALUnitPacket{payloadHeader: header, payload: nalu[h265NaluHeaderSize:]}
+		if err := p.writeNALU(&writer, packet); err != nil {
+			return err
+		}
+	}
 
-				continue
-			}
-			if len(naluBuffer) == 0 {
-				if canAggregateH265(mtu, &pending) {
-					naluBuffer = append(naluBuffer, pending)
-				} else {
-					payloads = append(payloads, pending.serialize(make([]byte, 0, pending.wireSize())))
-				}
-			} else {
-				// can't fit any more packets, just send what we have and make current first in buffer
-				if shouldAggregateH265Now(mtu, naluBuffer, pending) {
-					flushBuffer()
-				}
-				naluBuffer = append(naluBuffer, pending)
+	return writer.finish()
+}
+
+func h265ParameterSetID(packet h265SingleNALUnitPacket) (uint32, bool) {
+	switch packet.payloadHeader.Type() {
+	case h265NaluVpsType:
+		id, ok := h265VpsID(packet.payload)
+
+		return id, ok && id < h265MaxVpsCount
+	case h265NaluSpsType:
+		id, ok := h265SpsID(packet.payloadHeader.LayerID(), packet.payload)
+
+		return id, ok && id < h265MaxSpsCount
+	case h265NaluPpsType:
+		id, ok := h265PpsID(packet.payload)
+
+		return id, ok && id < h265MaxPpsCount
+	default:
+		return 0, false
+	}
+}
+
+func (p *H265Payloader) writeNALU(writer *videoWriter, packet h265SingleNALUnitPacket) error {
+	if p.SkipAggregation {
+		p.cache = nil
+
+		return writeH265NALU(writer, packet, false)
+	}
+
+	typ := packet.payloadHeader.Type()
+	if typ == h265NaluAudType || typ == h265NaluFillerType {
+		return nil
+	}
+	if id, ok := h265ParameterSetID(packet); ok {
+		p.cacheParameterSet(typ, id, packet)
+
+		return nil
+	}
+
+	if p.cache != nil {
+		for _, entry := range p.cache.entries {
+			if err := writeH265NALU(writer, entry.packet, true); err != nil {
+				return err
 			}
 		}
-	})
+		p.cache = nil
+	}
 
-	flushBuffer()
+	return writeH265NALU(writer, packet, true)
+}
 
-	return payloads
+func writeH265NALU(writer *videoWriter, packet h265SingleNALUnitPacket, aggregate bool) error {
+	size := packet.wireSize()
+	if size > len(writer.dst) {
+		return fragmentH265NALU(len(writer.dst), &packet, func(fragment h265FragmentationPacket) error {
+			out, err := writer.next(h265NaluHeaderSize + h265FragmentationUnitHeaderSize + len(fragment.payload))
+			if err != nil {
+				return err
+			}
+			fragment.serialize(out[:0])
+
+			return nil
+		})
+	}
+
+	if aggregate && len(packet.payload) > 0 && writer.n > h265NaluHeaderSize {
+		first := H265NALUHeader(binary.BigEndian.Uint16(writer.dst))
+		if !first.IsFragmentationUnit() && writer.appendAggregationUnit(uint16(packet.payloadHeader), packet.payload, first.IsAggregationPacket()) {
+			header := h265AggregationHeader(first, packet.payloadHeader)
+			binary.BigEndian.PutUint16(writer.dst, uint16(header))
+
+			return nil
+		}
+	}
+
+	out, err := writer.next(size)
+	if err != nil {
+		return err
+	}
+	packet.serialize(out[:0])
+
+	return nil
 }
 
 // h265ParamBits is a minimal parameter-set id reader.
