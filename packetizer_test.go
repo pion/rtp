@@ -85,18 +85,22 @@ func TestPacketizeToSenderOwnsStream(t *testing.T) {
 }
 
 func TestPacketizeToStopsOnEmitError(t *testing.T) {
-	var calls int
 	sample := rtp.MediaSample{Payload: []byte{1, 2, 3}}
-	err := (&codecs.G711Payloader{}).PacketizeTo(make([]byte, 1), sample, func(rtp.PayloadFragment) error {
-		calls++
-		if calls == 2 {
-			return io.ErrClosedPipe
-		}
+	// A short buffer in the sender can occur after a successful write.
+	// Propagate it like any other callback error.
+	for _, emitErr := range []error{io.ErrClosedPipe, io.ErrShortBuffer} {
+		var calls int
+		err := (&codecs.G711Payloader{}).PacketizeTo(make([]byte, 1), sample, func(rtp.PayloadFragment) error {
+			calls++
+			if calls == 2 {
+				return emitErr
+			}
 
-		return nil
-	})
-	require.ErrorIs(t, err, io.ErrClosedPipe)
-	require.Equal(t, 2, calls)
+			return nil
+		})
+		require.Same(t, emitErr, err)
+		require.Equal(t, 2, calls)
+	}
 }
 
 func TestPacketizeToRoundTrip(t *testing.T) {
