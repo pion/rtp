@@ -118,6 +118,7 @@ func TestPacketizeToRoundTrip(t *testing.T) {
 		{"VP9", &codecs.VP9Payloader{FlexibleMode: true}, &codecs.VP9Depacketizer{}, []byte{1, 2, 3, 4, 5, 6}},
 		{"AV1", &codecs.AV1Payloader{}, &codecs.AV1Depacketizer{}, []byte{0x32, 5, 1, 2, 3, 4, 5}},
 		{"H265", &codecs.H265Payloader{}, &codecs.H265Depacketizer{}, []byte{0, 0, 0, 1, 0x26, 1, 2, 3, 4, 5}},
+		{"H266", &codecs.H266Packetizer{}, &codecs.H266Depacketizer{}, []byte{0, 0, 0, 1, 0, 0x39, 2, 3, 4, 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := &recordingStream{header: rtp.Header{Version: 2, SSRC: 42, Timestamp: 1234}}
