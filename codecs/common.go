@@ -4,6 +4,7 @@
 package codecs
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/pion/rtp/v3"
@@ -247,4 +248,30 @@ func (w *videoWriter) finish() error {
 	}
 
 	return w.emit(rtp.PayloadFragment{Payload: w.dst[:w.n:w.n], Marker: true})
+}
+
+func (w *videoWriter) appendAggregationUnit(header uint16, payload []byte, alreadyAggregated bool) bool {
+	const headerSize, lengthSize = 2, 2
+	size := headerSize + len(payload)
+	needed := lengthSize + size
+	if !alreadyAggregated {
+		needed += headerSize + lengthSize
+	}
+	if needed > len(w.dst)-w.n {
+		return false
+	}
+
+	if !alreadyAggregated {
+		// Convert the single NAL unit to the first length-prefixed entry.
+		copy(w.dst[headerSize+lengthSize:], w.dst[:w.n])
+		binary.BigEndian.PutUint16(w.dst[headerSize:], uint16(w.n)) //nolint:gosec // Fits in dst.
+		w.n += headerSize + lengthSize
+	}
+	unit := w.dst[w.n:]
+	binary.BigEndian.PutUint16(unit, uint16(size)) //nolint:gosec // Fits in dst.
+	binary.BigEndian.PutUint16(unit[lengthSize:], header)
+	copy(unit[lengthSize+headerSize:], payload)
+	w.n += lengthSize + size
+
+	return true
 }

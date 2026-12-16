@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"slices"
 )
 
@@ -43,48 +44,33 @@ var (
 	annexbNALUStartCode = []byte{0x00, 0x00, 0x00, 0x01}
 )
 
-func emitNalus(nals []byte, emit func([]byte)) {
-	// look for 3-byte NALU start code
-	start := bytes.Index(nals, naluStartCode)
-	offset := 3
+func nalus(data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		_, rest, found := bytes.Cut(data, naluStartCode)
+		if !found {
+			yield(data)
 
-	if start == -1 {
-		// no start code, emit the whole buffer
-		emit(nals)
+			return
+		}
 
-		return
+		for {
+			nalu, next, found := bytes.Cut(rest, naluStartCode)
+			if !found {
+				yield(nalu)
+
+				return
+			}
+			if !yield(bytes.TrimSuffix(nalu, []byte{0})) {
+				return
+			}
+			rest = next
+		}
 	}
+}
 
-	length := len(nals)
-
-	for start < length {
-		// look for the next NALU start (end of this NALU)
-		end := bytes.Index(nals[start+offset:], naluStartCode)
-		if end == -1 {
-			// no more NALUs, emit the rest of the buffer
-			emit(nals[start+offset:])
-
-			break
-		}
-
-		// next NALU start
-		nextStart := start + offset + end
-
-		// check if the next NALU is actually a 4-byte start code
-		endIs4Byte := nals[nextStart-1] == 0
-		if endIs4Byte {
-			nextStart--
-		}
-
-		emit(nals[start+offset : nextStart])
-
-		start = nextStart
-
-		if endIs4Byte {
-			offset = 4
-		} else {
-			offset = 3
-		}
+func emitNalus(nals []byte, emit func([]byte)) {
+	for nalu := range nalus(nals) {
+		emit(nalu)
 	}
 }
 
