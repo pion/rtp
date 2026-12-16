@@ -10,14 +10,6 @@ import (
 	"github.com/pion/rtp/v3"
 )
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-
-	return b
-}
-
 // audioDepacketizer is a mixin for audio codec depacketizers.
 type audioDepacketizer struct{}
 
@@ -60,6 +52,7 @@ func resizeUint16Slice(s []uint16, desiredSize int) []uint16 {
 type accessUnit struct {
 	rtp.MediaUnit
 	fragmentPending bool
+	discard         bool
 }
 
 type accessUnitCodec interface {
@@ -94,7 +87,11 @@ func (u *accessUnit) push(packet *rtp.Packet, codec accessUnitCodec, emit func(r
 
 	media, pending, err := codec.decodeFragment(packet.Payload)
 	if err != nil {
+		discard := u.discard
 		codec.Reset()
+		if discard {
+			u.Timestamp, u.discard = packet.Timestamp, !packet.Marker
+		}
 
 		return err
 	}

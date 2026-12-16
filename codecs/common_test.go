@@ -14,17 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCommon_Min(t *testing.T) {
-	res := minInt(1, -1)
-	assert.Equal(t, -1, res)
-
-	res = minInt(1, 2)
-	assert.Equal(t, 1, res)
-
-	res = minInt(3, 3)
-	assert.Equal(t, 3, res)
-}
-
 func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 	type unmarshaller interface {
 		Unmarshal(data []byte) ([]byte, error)
