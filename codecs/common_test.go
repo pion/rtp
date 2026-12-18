@@ -4,21 +4,15 @@
 package codecs
 
 import (
+	"bytes"
+	"io"
+	"slices"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-func TestCommon_Min(t *testing.T) {
-	res := minInt(1, -1)
-	assert.Equal(t, -1, res)
-
-	res = minInt(1, 2)
-	assert.Equal(t, 1, res)
-
-	res = minInt(3, 3)
-	assert.Equal(t, 3, res)
-}
 
 func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 	type unmarshaller interface {
@@ -241,4 +235,76 @@ func TestZeroAllocations(t *testing.T) { //nolint:maintidx
 
 		assert.Equal(t, 0.0, allocs)
 	}
+}
+
+func mediaPacket(timestamp uint32, marker bool, payload ...byte) *rtp.Packet {
+	return &rtp.Packet{Header: rtp.Header{Timestamp: timestamp, Marker: marker}, Payload: payload}
+}
+
+func collectUnits(units *[]rtp.MediaUnit) func(rtp.MediaUnit) error {
+	return func(unit rtp.MediaUnit) error {
+		unit.Payload = slices.Clone(unit.Payload)
+		*units = append(*units, unit)
+
+		return nil
+	}
+}
+
+func TestDepacketizeDescriptorOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		decoder            rtp.Depacketizer
+		single, start, end byte
+	}{
+		{"VP8", &VP8Depacketizer{}, 0x10, 0x10, 0x00},
+		{"VP9", &VP9Depacketizer{}, 0x0c, 0x08, 0x04},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var units []rtp.MediaUnit
+			emit := collectUnits(&units)
+			d := tc.decoder
+			require.ErrorIs(t, d.Depacketize(mediaPacket(1, true, tc.single), emit), errShortPacket)
+
+			require.NoError(t, d.Depacketize(mediaPacket(2, false, tc.start, 1), emit))
+			require.ErrorIs(t, d.Depacketize(mediaPacket(2, true, tc.end), emit), errShortPacket)
+			require.NoError(t, d.Depacketize(mediaPacket(2, true, tc.end, 2), emit))
+			require.Empty(t, units)
+
+			require.NoError(t, d.Depacketize(mediaPacket(3, false, tc.start, 3), emit))
+			require.NoError(t, d.Depacketize(&rtp.Packet{Header: rtp.Header{Padding: true}}, emit))
+			require.NoError(t, d.Depacketize(mediaPacket(3, true, tc.end, 4), emit))
+			require.Equal(t, []rtp.MediaUnit{{Timestamp: 3, Payload: []byte{3, 4}}}, units)
+		})
+	}
+}
+
+type fragmentCollector struct {
+	fragments []rtp.PayloadFragment
+	failOn    int
+}
+
+func (c *fragmentCollector) emit(fragment rtp.PayloadFragment) error {
+	if c.failOn == len(c.fragments)+1 {
+		return io.ErrClosedPipe
+	}
+	fragment.Payload = bytes.Clone(fragment.Payload)
+	c.fragments = append(c.fragments, fragment)
+
+	return nil
+}
+
+// packetizePayloads saves the emitted bytes for comparisons with test vectors.
+func packetizePayloads(tb testing.TB, payloader rtp.Payloader, mtu int, payload []byte) [][]byte {
+	tb.Helper()
+
+	var payloads [][]byte
+	sample := rtp.MediaSample{Payload: payload}
+	err := payloader.PacketizeTo(make([]byte, mtu), sample, func(fragment rtp.PayloadFragment) error {
+		payloads = append(payloads, bytes.Clone(fragment.Payload))
+
+		return nil
+	})
+	require.NoError(tb, err)
+
+	return payloads
 }

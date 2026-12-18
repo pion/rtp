@@ -4,9 +4,12 @@
 package codecs
 
 import (
+	"io"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestVP8Packet_Unmarshal(t *testing.T) {
@@ -84,10 +87,10 @@ func TestVP8Packet_Unmarshal(t *testing.T) {
 	assert.NoError(t, err, "Header with PictureID")
 }
 
-func TestVP8Payloader_Payload(t *testing.T) {
+func TestVP8Payloader_PacketizeTo(t *testing.T) {
 	testCases := map[string]struct {
 		payloader VP8Payloader
-		mtu       uint16
+		mtu       int
 		payload   [][]byte
 		expected  [][][]byte
 	}{
@@ -172,25 +175,75 @@ func TestVP8Payloader_Payload(t *testing.T) {
 			pck := testCase.payloader
 
 			for i := range testCase.payload {
-				res := pck.Payload(testCase.mtu, testCase.payload[i])
+				res := packetizePayloads(t, &pck, testCase.mtu, testCase.payload[i])
 				assert.Equal(t, testCase.expected[i], res, "Generated packet differs")
 			}
 		})
 	}
 
-	t.Run("Error", func(t *testing.T) {
+	t.Run("ShortBuffer", func(t *testing.T) {
 		pck := VP8Payloader{}
-		payload := []byte{0x90, 0x90, 0x90}
-
-		// Positive MTU, nil payload
-		res := pck.Payload(1, nil)
-		assert.Len(t, res, 0, "Generated payload should be empty")
-
-		// Positive MTU, small payload
-		// MTU of 1 results in fragment size of 0
-		res = pck.Payload(1, payload)
-		assert.Len(t, res, 0, "Generated payload should be empty")
+		dst := make([]byte, 1)
+		var collector fragmentCollector
+		require.NoError(t, pck.PacketizeTo(dst, rtp.MediaSample{}, collector.emit))
+		sample := rtp.MediaSample{Payload: []byte{0x90, 0x90, 0x90}}
+		require.ErrorIs(t, pck.PacketizeTo(dst, sample, collector.emit), io.ErrShortBuffer)
+		assert.Empty(t, collector.fragments)
 	})
+}
+
+func TestVP8PacketizeToNonReference(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		enablePictureID bool
+		budget          int
+		want            []rtp.PayloadFragment
+	}{
+		{
+			name:   "WithoutPictureID",
+			budget: 2,
+			want: []rtp.PayloadFragment{
+				{Payload: []byte{0x30, 1}},
+				{Payload: []byte{0x20, 2}, Marker: true},
+				{Payload: []byte{0x10, 3}, Marker: true},
+			},
+		},
+		{
+			name:            "WithPictureID",
+			enablePictureID: true,
+			budget:          5,
+			want: []rtp.PayloadFragment{
+				{Payload: []byte{0xb0, 0x80, 0x80, 0, 1}},
+				{Payload: []byte{0xa0, 0x80, 0x80, 0, 2}, Marker: true},
+				{Payload: []byte{0x90, 0x80, 0x80, 1, 3}, Marker: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payloader := VP8Payloader{EnablePictureID: tc.enablePictureID}
+			dst := make([]byte, tc.budget)
+			var collector fragmentCollector
+			sample := rtp.MediaSample{Payload: []byte{1, 2}, Metadata: VP8Metadata{NonReference: true}}
+			require.NoError(t, payloader.PacketizeTo(dst, sample, collector.emit))
+			require.NoError(t, payloader.PacketizeTo(dst, rtp.MediaSample{Payload: []byte{3}}, collector.emit))
+			assert.Equal(t, tc.want, collector.fragments)
+		})
+	}
+}
+
+func TestVP8PacketizeToInvalidMetadata(t *testing.T) {
+	payloader := VP8Payloader{EnablePictureID: true}
+	var collector fragmentCollector
+	dst := make([]byte, 5)
+	sample := rtp.MediaSample{Payload: []byte{1}, Metadata: AudioMetadata{}}
+	require.ErrorIs(t, payloader.PacketizeTo(dst, sample, collector.emit), errVP8Metadata)
+	require.Empty(t, collector.fragments)
+
+	// Invalid metadata must not consume a picture ID.
+	sample.Metadata = VP8Metadata{}
+	require.NoError(t, payloader.PacketizeTo(dst, sample, collector.emit))
+	require.Len(t, collector.fragments, 1)
+	assert.Equal(t, []byte{0x90, 0x80, 0x80, 0, 1}, collector.fragments[0].Payload)
 }
 
 func TestVP8IsPartitionHead(t *testing.T) {
@@ -210,4 +263,13 @@ func TestVP8IsPartitionHead(t *testing.T) {
 			"Packet without S flag should not be the head of a new partition",
 		)
 	})
+}
+
+func TestVP8PacketizeToWriteError(t *testing.T) {
+	var payloader VP8Payloader
+	collector := fragmentCollector{failOn: 2}
+	err := payloader.PacketizeTo(make([]byte, 2), rtp.MediaSample{Payload: []byte{1, 2, 3}}, collector.emit)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Len(t, collector.fragments, 1)
+	assert.Equal(t, rtp.PayloadFragment{Payload: []byte{0x10, 1}}, collector.fragments[0])
 }

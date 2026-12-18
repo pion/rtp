@@ -4,9 +4,12 @@
 package codecs
 
 import (
+	"io"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOpusPacket_Unmarshal(t *testing.T) {
@@ -28,23 +31,6 @@ func TestOpusPacket_Unmarshal(t *testing.T) {
 	assert.NotNil(t, raw, "Result shouldn't be nil in case of success")
 }
 
-func TestOpusPayloader_Payload(t *testing.T) {
-	pck := OpusPayloader{}
-	payload := []byte{0x90, 0x90, 0x90}
-
-	// Positive MTU, nil payload
-	res := pck.Payload(1, nil)
-	assert.Len(t, res, 0, "Generated payload should be empty")
-
-	// Positive MTU, small payload
-	res = pck.Payload(1, payload)
-	assert.Len(t, res, 1, "Generated payload should be the 1")
-
-	// Positive MTU, small payload
-	res = pck.Payload(2, payload)
-	assert.Len(t, res, 1, "Generated payload should be the 1")
-}
-
 func TestOpusIsPartitionHead(t *testing.T) {
 	opus := &OpusPacket{}
 	t.Run("NormalPacket", func(t *testing.T) {
@@ -53,4 +39,18 @@ func TestOpusIsPartitionHead(t *testing.T) {
 			"All OPUS RTP packet should be the head of a new partition",
 		)
 	})
+}
+
+func TestOpusPacketizeTo(t *testing.T) {
+	opus := &OpusPayloader{}
+	var collector fragmentCollector
+	dst := make([]byte, 3)
+	require.NoError(t, opus.PacketizeTo(dst, rtp.MediaSample{}, collector.emit))
+	sample := rtp.MediaSample{Payload: []byte{0xf8, 0xff, 0xfe}, Metadata: AudioMetadata{TalkspurtStart: true}}
+	for _, size := range []int{1, 2} {
+		require.ErrorIs(t, opus.PacketizeTo(dst[:size], sample, collector.emit), io.ErrShortBuffer)
+	}
+	require.Empty(t, collector.fragments)
+	require.NoError(t, opus.PacketizeTo(dst, sample, collector.emit))
+	assert.Equal(t, []rtp.PayloadFragment{{Payload: sample.Payload, Marker: true}}, collector.fragments)
 }

@@ -5,11 +5,45 @@ package codecs
 
 import (
 	"encoding/binary"
+	"io"
 	"slices"
 	"testing"
 
+	"github.com/pion/rtp/v3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func newH266AggregationPacket(packets []h266SingleNALUnitPacket) (*h266AggregationPacket, error) {
+	size := h266NaluHeaderSize
+	for _, packet := range packets {
+		size += 2 + h266NaluHeaderSize + len(packet.payload)
+	}
+	writer := videoWriter{dst: make([]byte, size)}
+	for _, packet := range packets {
+		packet.donl = nil
+		if err := writeH266NALU(&writer, packet); err != nil {
+			return nil, err
+		}
+	}
+
+	return &h266AggregationPacket{
+		payloadHeader: h266NALUHeader(binary.BigEndian.Uint16(writer.dst)),
+		donl:          packets[0].donl,
+		payload:       writer.dst[h266NaluHeaderSize:writer.n],
+	}, nil
+}
+
+func newH266FragmentationPackets(mtu int, packet *h266SingleNALUnitPacket) ([]h266FragmentationPacket, error) {
+	var fragments []h266FragmentationPacket
+	err := emitH266Fragments(mtu, *packet, func(fragment h266FragmentationPacket) error {
+		fragments = append(fragments, fragment)
+
+		return nil
+	})
+
+	return fragments, err
+}
 
 func createTestH266Header(pType, layerID, tid uint8, f, z bool) h266NALUHeader {
 	var fVal, zVal uint16
@@ -451,10 +485,32 @@ func TestH266Packetizer_Single(t *testing.T) {
 	payload := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	basicPacket = append(basicPacket, payload...)
 
-	packets := packetizer.Payload(100, basicPacket)
-	assert.Equal(t, 1, len(packets), "Expected only 1 NALU to be generated")
+	packets := packetizePayloads(t, &packetizer, 100, basicPacket)
+	require.Len(t, packets, 1)
 	assert.Equal(t, uint16(header), binary.BigEndian.Uint16(packets[0][0:2]), "Expected headers to match")
 	assert.Equal(t, payload, packets[0][2:], "Expected payloads to match")
+}
+
+func TestH266PacketizeToShortBufferRetry(t *testing.T) {
+	var packetizer H266Packetizer
+	var collector fragmentCollector
+	dst := make([]byte, 12)
+	sample := rtp.MediaSample{Payload: []byte{
+		0, 0, 1, 2, 0x0a, 1,
+		0, 0, 1, 1, 0x11, 2,
+		0, 0, 1, 0, 0x19, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+		0, 0, 1, 0, 0x09, 3,
+	}}
+	require.ErrorIs(t, packetizer.PacketizeTo(dst[:3], sample, collector.emit), io.ErrShortBuffer)
+	require.Empty(t, collector.fragments)
+
+	require.NoError(t, packetizer.PacketizeTo(dst, sample, collector.emit))
+	require.Equal(t, []rtp.PayloadFragment{
+		{Payload: []byte{1, 0xe1, 0, 3, 2, 0x0a, 1, 0, 3, 1, 0x11, 2}},
+		{Payload: []byte{0, 0xe9, 0x83, 1, 2, 3, 4, 5, 6, 7, 8, 9}},
+		{Payload: []byte{0, 0xe9, 0x43, 10, 11}},
+		{Payload: []byte{0, 0x09, 3}, Marker: true},
+	}, collector.fragments)
 }
 
 func TestH266Packetizer_Aggregated(t *testing.T) {
@@ -471,9 +527,9 @@ func TestH266Packetizer_Aggregated(t *testing.T) {
 	copy(two, basicPacket)
 	copy(two[len(basicPacket):], basicPacket)
 
-	packets := packetizer.Payload(100, two)
+	packets := packetizePayloads(t, &packetizer, 100, two)
 
-	assert.Equal(t, 1, len(packets), "Expected only 1 NALU to be generated")
+	require.Len(t, packets, 1)
 	aggregated := packets[0]
 	parsedHeader := h266NALUHeader(binary.BigEndian.Uint16(aggregated[0:2]))
 
@@ -515,9 +571,9 @@ func TestH266Packetizer_Fragmented(t *testing.T) {
 	}
 	bigPacket = append(bigPacket, payload...)
 
-	packets := packetizer.Payload(50, bigPacket)
+	packets := packetizePayloads(t, &packetizer, 50, bigPacket)
 
-	assert.Equal(t, 2, len(packets), "Expected 2 NALUs to be generated")
+	require.Len(t, packets, 2)
 	parsedHeader := h266NALUHeader(binary.BigEndian.Uint16(packets[0][0:2]))
 
 	assert.Equal(t, h266NaluFragmentationUnitType, int(parsedHeader.Type()), "NALU header should be type 28")
@@ -539,14 +595,14 @@ func TestH266Depacketizer_Roundtrip(t *testing.T) {
 				continue
 			}
 
-			emitH266Nalus(p, func(b []byte) {
+			for b := range nalus(p) {
 				parsed, err := parseH266Packet(b, false)
 				assert.Nil(t, err)
 				if err != nil {
-					return
+					continue
 				}
 				output = append(output, parsed)
-			})
+			}
 		}
 		assert.Equal(t, expected, output)
 	}
@@ -627,6 +683,21 @@ func TestH266Depacketizer_Roundtrip(t *testing.T) {
 	}
 
 	testDepacketizer(fragmentsPacketized, []isH266Packet{largePacket}, false)
+
+	var decoder H266Depacketizer
+	var units []rtp.MediaUnit
+	emit := collectUnits(&units)
+	require.NoError(t, decoder.Depacketize(mediaPacket(89, false, fragmentsPacketized[0]...), emit))
+	require.NoError(t, decoder.Depacketize(mediaPacket(89, true, aggregationPacketized...), emit))
+	require.Empty(t, units)
+
+	for i, fragment := range fragmentsPacketized {
+		pkt := mediaPacket(90, i == len(fragmentsPacketized)-1, fragment...)
+		require.NoError(t, decoder.Depacketize(pkt, emit))
+		clear(fragment)
+	}
+	expected := largePacket.packetize(slices.Clone(annexbNALUStartCode))
+	require.Equal(t, []rtp.MediaUnit{{Payload: expected, Timestamp: 90}}, units)
 
 	// with DONL
 

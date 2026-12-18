@@ -6,8 +6,10 @@ package frame
 import (
 	"testing"
 
-	"github.com/pion/rtp/codecs"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // First is Fragment (and no buffer)
@@ -66,18 +68,31 @@ func TestAV1_ReadFrames_E2E(t *testing.T) {
 
 	payloader := &codecs.AV1Payloader{}
 	f := &AV1{}
+	dst := make([]byte, mtu)
 	for _, originalFrame := range frames {
-		for _, payload := range payloader.Payload(mtu, originalFrame) {
+		sample := rtp.MediaSample{Payload: originalFrame}
+		complete := false
+		err := payloader.PacketizeTo(dst, sample, func(fragment rtp.PayloadFragment) error {
+			require.False(t, complete)
 			rtpPacket := &codecs.AV1Packet{} // nolint:staticcheck
-			_, err := rtpPacket.Unmarshal(payload)
-			assert.NoError(t, err)
+			if _, err := rtpPacket.Unmarshal(fragment.Payload); err != nil {
+				return err
+			}
 
 			decodedFrame, err := f.ReadFrames(rtpPacket)
-			assert.NoError(t, err)
-
-			if len(decodedFrame) != 0 {
-				assert.Equal(t, originalFrame, decodedFrame[0])
+			if err != nil {
+				return err
 			}
-		}
+			if fragment.Marker {
+				complete = true
+				assert.Equal(t, [][]byte{originalFrame}, decodedFrame)
+			} else {
+				assert.Empty(t, decodedFrame)
+			}
+
+			return nil
+		})
+		require.NoError(t, err)
+		require.True(t, complete)
 	}
 }

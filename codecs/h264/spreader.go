@@ -8,7 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/pion/rtp"
+	"github.com/pion/rtp/v3"
 )
 
 type Spreader struct {

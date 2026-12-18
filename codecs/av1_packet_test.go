@@ -5,10 +5,13 @@ package codecs
 
 import (
 	"fmt"
+	"io"
 	"testing"
 
-	"github.com/pion/rtp/codecs/av1/obu"
+	"github.com/pion/rtp/v3"
+	"github.com/pion/rtp/v3/codecs/av1/obu"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testAV1AggregationHeader struct {
@@ -97,9 +100,9 @@ func testAV1TestRun(t *testing.T, tests []testAV1Tests) {
 
 	for _, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
-			result := payloader.Payload(test.MTU, test.InputPayload)
+			result := packetizePayloads(t, payloader, int(test.MTU), test.InputPayload)
 
-			assert.Equal(t, len(test.OutputPayloads), len(result))
+			require.Len(t, result, len(test.OutputPayloads))
 
 			for i := range result {
 				assert.Equal(t, test.OutputPayloads[i], result[i])
@@ -108,13 +111,17 @@ func testAV1TestRun(t *testing.T, tests []testAV1Tests) {
 	}
 }
 
-func TestAV1Payloader_ShortMtU(t *testing.T) {
-	p := &AV1Payloader{}
+func TestAV1Payloader_ShortMTU(t *testing.T) {
+	payloader := &AV1Payloader{}
+	sample := rtp.MediaSample{Payload: []byte{0x36, 0x70, 1, 2}}
+	for _, mtu := range []int{0, 1} {
+		var collector fragmentCollector
+		err := payloader.PacketizeTo(make([]byte, mtu), sample, collector.emit)
+		require.ErrorIs(t, err, io.ErrShortBuffer)
+		require.Empty(t, collector.fragments)
+	}
 
-	assert.Len(t, p.Payload(0, []byte{0x00, 0x01, 0x18}), 0, "Expected empty payload")
-	assert.Len(t, p.Payload(1, []byte{0x00, 0x01, 0x18}), 0, "Expected empty payload")
-	// 2 is the minimum MTU for AV1 (aggregate header + 1 byte)
-	assert.Greater(t, len(p.Payload(2, []byte{0x00, 0x01, 0x18})), 0)
+	assert.Equal(t, [][]byte{{0x50, 0x34}, {0xd0, 0x70}, {0x90, 2}}, packetizePayloads(t, payloader, 2, sample.Payload))
 }
 
 func TestAV1Payloader_SinglePacket(t *testing.T) {
@@ -1181,9 +1188,9 @@ func TestAV1Payloader_Padding(t *testing.T) {
 	}
 	payloader := &AV1Payloader{}
 
-	assert.Empty(t, payloader.Payload(6, padding.Marshal()))
+	assert.Empty(t, packetizePayloads(t, payloader, 6, padding.Marshal()))
 	assert.Equal(t, [][]byte{{0x28, 0x02, 0x08, 0x01, 0x30, 0x02}},
-		payloader.Payload(6, (testAV1MultiOBUsPayload{padding, sequence, padding, frame, padding}).Marshal()),
+		packetizePayloads(t, payloader, 6, (testAV1MultiOBUsPayload{padding, sequence, padding, frame, padding}).Marshal()),
 	)
 }
 
@@ -1580,6 +1587,24 @@ func TestAV1Payloader_SequenceHeader(t *testing.T) {
 	}
 
 	testAV1TestRun(t, tests)
+
+	for _, tc := range []struct {
+		header      byte
+		newSequence bool
+	}{
+		{0x08, false},
+		{0x30, true},
+	} {
+		sample := rtp.MediaSample{
+			Payload:  []byte{tc.header, 1},
+			Metadata: AV1Metadata{NewCodedVideoSequence: tc.newSequence},
+		}
+		var collector fragmentCollector
+		require.NoError(t, (&AV1Payloader{}).PacketizeTo(make([]byte, 2), sample, collector.emit))
+		require.Len(t, collector.fragments, 2)
+		assert.Equal(t, tc.newSequence, collector.fragments[0].Payload[0]&av1NMask != 0)
+		assert.Zero(t, collector.fragments[1].Payload[0]&av1NMask)
+	}
 }
 
 func TestAv1Payloader_FragmentedEdgeLeb128Size(t *testing.T) {
@@ -1689,63 +1714,29 @@ func TestAv1Payloader_FragmentedEdgeLeb128Size(t *testing.T) {
 }
 
 func TestAV1Payloader_ReturnEarlyOnError(t *testing.T) {
-	tests := []testAV1Tests{
-		{
-			Name:         "Should return early on empty payload",
-			MTU:          1000,
-			InputPayload: []byte{},
-		},
-		{
-			Name:         "Should return early on nil payload",
-			MTU:          1000,
-			InputPayload: nil,
-		},
-		{
-			Name:         "Should return early on invalid OBU (missing extension header)",
-			MTU:          1000,
-			InputPayload: []byte{0x04},
-		},
-		{
-			Name:         "Should return early on invalid OBU (invalid obu_size leb128)",
-			MTU:          1000,
-			InputPayload: []byte{0x4a, 0xff},
-		},
-		{
-			Name: "Should return early on small packets (obu_size is bigger than the payload)",
-			MTU:  1000,
-			InputPayload: append(
-				(testAV1OBUPayload{
-					Header: &obu.Header{
-						Type:         obu.OBUFrameHeader,
-						HasSizeField: true,
-					},
-					Payload: []byte{0x01, 0x02, 0x03, 0x04, 0x05},
-				}).Marshal(),
-				append(
-					(&obu.Header{
-						Type:         obu.OBUFrame,
-						HasSizeField: true,
-					}).Marshal(),
-					0x03,
-				)...,
-			),
-			OutputPayloads: [][]byte{
-				append(
-					(testAV1AggregationHeader{
-						W: 1,
-					}).Marshal(),
-					(testAV1OBUPayload{
-						Header: &obu.Header{
-							Type: obu.OBUFrameHeader,
-						},
-						Payload: []byte{0x01, 0x02, 0x03, 0x04, 0x05},
-					}).Marshal()...,
-				),
-			},
-		},
+	payloader := &AV1Payloader{}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr error
+	}{
+		{"nil", nil, nil},
+		{"empty", []byte{}, nil},
+		{"forbidden bit", []byte{0x80}, obu.ErrInvalidOBUHeader},
+		{"missing extension", []byte{0x04}, obu.ErrShortHeader},
+		{"incomplete size", []byte{0x4a, 0xff}, obu.ErrFailedToReadLEB128},
+		{"size above uint32", []byte{0x32, 0x80, 0x80, 0x80, 0x80, 0x10}, errShortPacket},
+		{"overlong size", []byte{0x32, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0}, obu.ErrFailedToReadLEB128},
+		{"short second OBU", []byte{0x1a, 5, 1, 2, 3, 4, 5, 0x32, 3}, errShortPacket},
+		{"invalid final OBU", []byte{0x1a, 1, 1, 0x32, 1, 2, 0x04}, obu.ErrShortHeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var collector fragmentCollector
+			err := payloader.PacketizeTo(make([]byte, 2), rtp.MediaSample{Payload: tc.payload}, collector.emit)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Empty(t, collector.fragments)
+		})
 	}
-
-	testAV1TestRun(t, tests)
 }
 
 func TestAV1Payloader_Leb128Size(t *testing.T) {
@@ -1825,14 +1816,18 @@ func TestAV1_depacketizer_to_packetizer(t *testing.T) {
 			depacketizer := &AV1Depacketizer{}
 			result := make([]byte, 0)
 
-			packets := payloader.Payload(mtu, payload)
-			for _, packet := range packets {
-				p, err := depacketizer.Unmarshal(packet)
-				assert.NoError(t, err)
-				assert.GreaterOrEqual(t, int(mtu), len(packet), "Expected packet size to be smaller or equal to %d", mtu)
+			sample := rtp.MediaSample{Payload: payload}
+			err := payloader.PacketizeTo(make([]byte, mtu), sample, func(fragment rtp.PayloadFragment) error {
+				assert.LessOrEqual(t, len(fragment.Payload), int(mtu))
+				media, err := depacketizer.Unmarshal(fragment.Payload)
+				if err != nil {
+					return err
+				}
+				result = append(result, media...)
 
-				result = append(result, p...)
-			}
+				return nil
+			})
+			require.NoError(t, err)
 
 			assert.Equalf(
 				t,
@@ -2080,7 +2075,7 @@ func FuzzAV1PacketUnmarshal(f *testing.F) {
 	})
 }
 
-func FuzzAV1PayloaderPayloadMTU(f *testing.F) {
+func FuzzAV1PacketizeToMTU(f *testing.F) {
 	sequenceHeader := (&obu.Header{
 		Type:         obu.OBUSequenceHeader,
 		HasSizeField: true,
@@ -2108,15 +2103,22 @@ func FuzzAV1PayloaderPayloadMTU(f *testing.F) {
 	f.Add(uint16(1500), largePayload)
 
 	f.Fuzz(func(t *testing.T, mtu uint16, data []byte) {
-		if mtu == 0 {
-			t.Skip()
-		}
+		sample := rtp.MediaSample{Payload: data}
+		dst := make([]byte, mtu)
+		emitted, marked := false, false
+		err := (&AV1Payloader{}).PacketizeTo(dst, sample, func(fragment rtp.PayloadFragment) error {
+			require.False(t, marked, "unexpected fragment after the marker")
+			require.LessOrEqual(t, len(fragment.Payload), len(dst))
+			require.GreaterOrEqual(t, len(fragment.Payload), 2)
+			require.Same(t, &dst[0], &fragment.Payload[0])
+			require.Equal(t, len(fragment.Payload), cap(fragment.Payload))
+			emitted, marked = true, fragment.Marker
 
-		payloader := &AV1Payloader{}
-		payloads := payloader.Payload(mtu, data)
-
-		for _, payload := range payloads {
-			assert.LessOrEqual(t, len(payload), int(mtu), "Payload size should not exceed MTU")
+			return nil
+		})
+		if err != nil {
+			require.False(t, emitted, "invalid sample emitted a partial temporal unit")
 		}
+		require.Equal(t, emitted, marked)
 	})
 }
