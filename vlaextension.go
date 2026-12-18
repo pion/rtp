@@ -112,13 +112,13 @@ func (v VLA) analyzeVLAForMarshaling(ctx *vlaMarshalingContext) error {
 		return err
 	}
 
-	ctx.commonSLBM = commonSLBMValues(ctx.slMBs[:])
+	ctx.commonSLBM = commonSLBMValues(ctx.slMBs[:v.RTPStreamCount])
 
 	// RID, NS, sl_bm fields
 	if ctx.commonSLBM != 0 {
 		ctx.requiredLen = 1
 	} else {
-		ctx.requiredLen = 3
+		ctx.requiredLen = 2 + (v.RTPStreamCount-1)/2
 	}
 
 	// #tl fields
@@ -155,6 +155,7 @@ func (v VLA) MarshalTo(buf []byte) (int, error) { //nolint:cyclop,gocognit
 		return 0, io.ErrShortBuffer
 	}
 
+	clear(buf[:ctx.requiredLen])
 	offset := 0
 
 	// RID, NS, sl_bm fields
@@ -231,22 +232,13 @@ func (v VLA) Marshal() ([]byte, error) {
 }
 
 func commonSLBMValues(slMBs []uint8) uint8 {
-	var common uint8
-	for i := range slMBs {
-		if slMBs[i] == 0 {
-			continue
-		}
-		if common == 0 {
-			common = slMBs[i]
-
-			continue
-		}
-		if slMBs[i] != common {
+	for _, slMB := range slMBs[1:] {
+		if slMB != slMBs[0] {
 			return 0
 		}
 	}
 
-	return common
+	return slMBs[0]
 }
 
 type vlaUnmarshalingContext struct {
