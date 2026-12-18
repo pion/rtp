@@ -450,9 +450,15 @@ func (h *Header) SetExtensionWithProfile(id uint8, payload []byte, intendedProfi
 		return err
 	}
 
-	// Validate existing extensions before changing the profile.
-	for i := range h.Extensions {
-		if err := headerExtensionCheck(intendedProfile, h.Extensions[i].id, h.Extensions[i].payload); err != nil {
+	// SetExtension replaces only the first matching ID. Validate everything that will remain.
+	skipped := false
+	for _, extension := range h.Extensions {
+		if !skipped && extension.id == id {
+			skipped = true
+
+			continue
+		}
+		if err := headerExtensionCheck(intendedProfile, extension.id, extension.payload); err != nil {
 			return err
 		}
 	}
