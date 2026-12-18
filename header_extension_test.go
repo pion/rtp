@@ -4,9 +4,11 @@
 package rtp
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestHeaderExtension_RFC8285OneByteExtension(t *testing.T) {
@@ -281,6 +283,18 @@ func TestHeaderExtension_RFC8285OneByteExtensionRewrite(t *testing.T) {
 	res, err = ext.Marshal()
 	assert.NoError(t, err)
 	assert.Equal(t, res, []byte{0xBE, 0xDE, 0x00, 0x02, 0x12, 0x04, 0x05, 0x06, 0x32, 0x07, 0x08, 0x09})
+}
+
+func TestOneByteExtensionRejectsEmptyPayload(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		extension := &OneByteHeaderExtension{}
+		if existing {
+			require.NoError(t, extension.Set(1, []byte{0xAA}))
+		}
+		before := bytes.Clone(extension.payload)
+		require.ErrorIs(t, extension.Set(1, nil), errRFC8285OneByteHeaderSize)
+		require.Equal(t, before, extension.payload)
+	}
 }
 
 func TestHeaderExtension_RFC8285TwoByteExtensionRewrite(t *testing.T) {
