@@ -1507,6 +1507,102 @@ func TestDeprecatedPaddingSizeField(t *testing.T) {
 	assert.EqualValues(t, 0, parsedPacket2.Header.PaddingSize)
 }
 
+func TestFirstExtensionWireEncoding(t *testing.T) {
+	for _, scenario := range []struct {
+		id      uint8
+		size    int
+		profile uint16
+		invalid bool
+	}{
+		{0, 2, 0, true},
+		{1, 0, ExtensionProfileTwoByte, false},
+		{1, 1, ExtensionProfileOneByte, false},
+		{14, 16, ExtensionProfileOneByte, false},
+		{15, 2, ExtensionProfileTwoByte, false},
+		{20, 2, ExtensionProfileTwoByte, false},
+		{255, 2, ExtensionProfileTwoByte, false},
+		{1, 17, ExtensionProfileTwoByte, false},
+		{1, 255, ExtensionProfileTwoByte, false},
+		{1, 256, 0, true},
+	} {
+		t.Run(fmt.Sprintf("id=%d/size=%d", scenario.id, scenario.size), func(t *testing.T) {
+			header := Header{Version: 2, SSRC: 123, CSRC: []uint32{42}}
+			before := header.Clone()
+			payload := bytes.Repeat([]byte{0x42}, scenario.size)
+			err := header.SetExtension(scenario.id, payload)
+			if scenario.invalid {
+				require.Error(t, err)
+				require.Equal(t, before, header, "invalid input must leave the entire header unchanged")
+
+				return
+			}
+			require.NoError(t, err)
+			encoded, err := header.Marshal()
+			require.NoError(t, err)
+			var decoded Header
+			_, err = decoded.Unmarshal(encoded)
+			require.NoError(t, err)
+			assert.Equal(t, scenario.profile, decoded.ExtensionProfile)
+			assert.Equal(t, []uint8{scenario.id}, decoded.GetExtensionIDs())
+			assert.Equal(t, payload, decoded.GetExtension(scenario.id))
+			assert.Equal(t, header.SSRC, decoded.SSRC)
+			assert.Equal(t, header.CSRC, decoded.CSRC)
+		})
+	}
+}
+
+func TestExplicitExtensionProfileWireEncoding(t *testing.T) {
+	for _, scenario := range []struct {
+		name           string
+		id             uint8
+		size           int
+		profile        uint16
+		initialProfile uint16
+		initialID      uint8
+		invalid        bool
+	}{
+		{"first two-byte short", 1, 2, ExtensionProfileTwoByte, 0, 0, false},
+		{"first one-byte high ID", 20, 2, ExtensionProfileOneByte, 0, 0, true},
+		{"first one-byte empty", 1, 0, ExtensionProfileOneByte, 0, 0, true},
+		{"first raw", 0, 4, 0x1234, 0, 0, false},
+		{"first raw invalid ID", 1, 4, 0x1234, 0, 0, true},
+		{"upgrade existing", 20, 2, ExtensionProfileTwoByte, ExtensionProfileOneByte, 1, false},
+		{"invalid downgrade", 2, 2, ExtensionProfileOneByte, ExtensionProfileTwoByte, 20, true},
+		{"existing one-byte empty", 2, 0, ExtensionProfileOneByte, ExtensionProfileOneByte, 1, true},
+		{"invalid raw to two-byte", 2, 2, ExtensionProfileTwoByte, 0x1234, 0, true},
+		{"invalid two-byte to raw", 0, 4, 0x1234, ExtensionProfileTwoByte, 20, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			header := Header{Version: 2, SSRC: 123}
+			if scenario.initialProfile != 0 {
+				header.Extension = true
+				header.ExtensionProfile = scenario.initialProfile
+				require.NoError(t, header.SetExtension(scenario.initialID, []byte{0xAA, 0xBB}))
+			}
+			before := header.Clone()
+			payload := bytes.Repeat([]byte{0x42}, scenario.size)
+			err := header.SetExtensionWithProfile(scenario.id, payload, scenario.profile)
+			if scenario.invalid {
+				require.Error(t, err)
+				require.Equal(t, before, header)
+
+				return
+			}
+			require.NoError(t, err)
+			encoded, err := header.Marshal()
+			require.NoError(t, err)
+			var decoded Header
+			_, err = decoded.Unmarshal(encoded)
+			require.NoError(t, err)
+			assert.Equal(t, scenario.profile, decoded.ExtensionProfile)
+			assert.Equal(t, payload, decoded.GetExtension(scenario.id))
+			if scenario.initialProfile != 0 {
+				assert.Equal(t, before.GetExtension(scenario.initialID), decoded.GetExtension(scenario.initialID))
+			}
+		})
+	}
+}
+
 func TestSetExtensionWithProfile(t *testing.T) {
 	t.Run("add two-byte extension due to the size > 16", func(t *testing.T) {
 		h := Header{}
@@ -1556,6 +1652,38 @@ func TestSetExtensionWithProfile(t *testing.T) {
 			0xbe, 0xde, 0x00, 0x01,
 			0x11, 0x02, 0x03, 0x00,
 		})
+	})
+
+	t.Run("replace an empty two-byte extension when switching to one-byte", func(t *testing.T) {
+		h := Header{Version: 2}
+		require.NoError(t, h.SetExtensionWithProfile(1, nil, ExtensionProfileTwoByte))
+		require.NoError(t, h.SetExtension(2, []byte{0xBB}))
+
+		require.NoError(t, h.SetExtensionWithProfile(1, []byte{0xAA}, ExtensionProfileOneByte))
+		encoded, err := h.Marshal()
+		require.NoError(t, err)
+		var decoded Header
+		_, err = decoded.Unmarshal(encoded)
+		require.NoError(t, err)
+		assert.Equal(t, uint16(ExtensionProfileOneByte), decoded.ExtensionProfile)
+		assert.Equal(t, []uint8{1, 2}, decoded.GetExtensionIDs())
+		assert.Equal(t, []byte{0xAA}, decoded.GetExtension(1))
+		assert.Equal(t, []byte{0xBB}, decoded.GetExtension(2))
+	})
+
+	t.Run("validate later extensions with the same ID", func(t *testing.T) {
+		var h Header
+		_, err := h.Unmarshal([]byte{
+			0x90, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78,
+			0x10, 0x00, 0x00, 0x01, // Two-byte profile, one 32-bit word.
+			0x01, 0x00, 0x01, 0x00, // Two empty extensions with ID 1.
+		})
+		require.NoError(t, err)
+		before := h.Clone()
+
+		err = h.SetExtensionWithProfile(1, []byte{0xAA}, ExtensionProfileOneByte)
+		require.ErrorIs(t, err, errRFC8285OneByteHeaderSize)
+		assert.Equal(t, before, h)
 	})
 
 	t.Run("Do not mutate packet for invalid extension", func(t *testing.T) {
