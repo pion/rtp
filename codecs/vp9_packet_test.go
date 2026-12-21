@@ -266,6 +266,29 @@ func TestVP9Packet_Unmarshal_ReusedPacket(t *testing.T) {
 	assert.Equal(t, fresh, reused)
 }
 
+func TestVP9Packet_Unmarshal_ReusedPacketWithoutTrim(t *testing.T) {
+	t.Run("reference indices", func(t *testing.T) {
+		p := VP9Packet{}
+		for range 4 {
+			payload, err := p.Unmarshal([]byte{0xD0, 0x01, 0x03, 0x04, 0xAA})
+			assert.NoError(t, err)
+			assert.Equal(t, []byte{0xAA}, payload)
+			assert.Equal(t, []uint8{1, 2}, p.PDiff)
+		}
+	})
+
+	t.Run("picture group", func(t *testing.T) {
+		p := VP9Packet{}
+		for range 4 {
+			_, err := p.Unmarshal([]byte{0x0A, 0x08, 0x01, 0x14, 0x01, 0xAA})
+			assert.NoError(t, err)
+			assert.Equal(t, []uint8{0}, p.PGTID)
+			assert.Equal(t, []bool{true}, p.PGU)
+			assert.Equal(t, [][]uint8{{1}}, p.PGPDiff)
+		}
+	})
+}
+
 func TestVP9Packet_Unmarshal_ReusedPacketDoesNotAllocate(t *testing.T) {
 	p := VP9Packet{}
 	allocs := testing.AllocsPerRun(100, func() {
