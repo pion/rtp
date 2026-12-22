@@ -291,13 +291,18 @@ func (p *H264Packet) parseBody(payload []byte) ([]byte, error) { //nolint:cyclop
 			return nil, errShortPacket
 		}
 
-		if p.fuaBuffer == nil {
+		isStart := payload[1]&fuStartBitmask != 0
+		isEnd := payload[1]&fuEndBitmask != 0
+
+		if isStart {
 			p.fuaBuffer = []byte{}
+		} else if p.fuaBuffer == nil {
+			return []byte{}, nil
 		}
 
 		p.fuaBuffer = append(p.fuaBuffer, payload[fuaHeaderSize:]...)
 
-		if payload[1]&fuEndBitmask != 0 {
+		if isEnd {
 			naluRefIdc := payload[0] & naluRefIdcBitmask
 			fragmentedNaluType := payload[1] & naluTypeBitmask
 
