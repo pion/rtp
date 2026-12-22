@@ -276,3 +276,32 @@ func TestH264DepacketizeReset(t *testing.T) {
 		0, 0, 0, 3, 0x65, 0x55, 0x66,
 	}}}, units)
 }
+
+func TestH264Packet_FUAWithoutStartAndStaleReset(t *testing.T) {
+	t.Run("drop fragments without start bit", func(t *testing.T) {
+		var pkt H264Packet
+		for _, frag := range [][]byte{
+			{0x7C, 0x05, 0xCC, 0xCC, 0xCC},
+			{0x7C, 0x45, 0xDD, 0xDD, 0xDD},
+		} {
+			out, err := pkt.Unmarshal(frag)
+			require.NoError(t, err)
+			assert.Empty(t, out)
+		}
+	})
+
+	t.Run("start bit discards incomplete previous fragment", func(t *testing.T) {
+		var pkt H264Packet
+		out, err := pkt.Unmarshal([]byte{0x7C, 0x85, 0xAA, 0xAA})
+		require.NoError(t, err)
+		assert.Empty(t, out)
+
+		out, err = pkt.Unmarshal([]byte{0x7C, 0x85, 0x11, 0x22})
+		require.NoError(t, err)
+		assert.Empty(t, out)
+
+		out, err = pkt.Unmarshal([]byte{0x7C, 0x45, 0x33, 0x44})
+		require.NoError(t, err)
+		assert.Equal(t, []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22, 0x33, 0x44}, out)
+	})
+}
