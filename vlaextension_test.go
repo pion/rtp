@@ -525,3 +525,77 @@ func BenchmarkVLA_MarshalTo(b *testing.B) {
 		vlaSinkInt, _ = vla.MarshalTo(vlaBuf)
 	}
 }
+
+func TestVLAMarshalDifferentBitmasks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vla      VLA
+		expected []byte
+	}{
+		{
+			name: "2 streams with different spatial layers",
+			vla: VLA{
+				RTPStreamCount: 2,
+				ActiveSpatialLayer: []SpatialLayer{
+					{RTPStreamID: 0, SpatialID: 0, TargetBitrates: []int{100}},
+					{RTPStreamID: 1, SpatialID: 0, TargetBitrates: []int{200}},
+					{RTPStreamID: 1, SpatialID: 1, TargetBitrates: []int{300}},
+				},
+			},
+			expected: []byte{0x10, 0x13, 0x00, 0x64, 0xc8, 0x01, 0xac, 0x02},
+		},
+		{
+			name: "2 streams with the last one paused",
+			vla: VLA{
+				RTPStreamCount: 2,
+				ActiveSpatialLayer: []SpatialLayer{
+					{RTPStreamID: 0, SpatialID: 0, TargetBitrates: []int{100}},
+				},
+			},
+			expected: []byte{0x10, 0x10, 0x00, 0x64},
+		},
+		{
+			name: "3 streams with the middle one paused",
+			vla: VLA{
+				RTPStreamCount: 3,
+				ActiveSpatialLayer: []SpatialLayer{
+					{RTPStreamID: 0, SpatialID: 0, TargetBitrates: []int{100}},
+					{RTPStreamID: 2, SpatialID: 0, TargetBitrates: []int{300}},
+				},
+			},
+			expected: []byte{0x20, 0x10, 0x10, 0x00, 0x64, 0xac, 0x02},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := tc.vla.Marshal()
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, b)
+
+			var parsed VLA
+			n, err := parsed.Unmarshal(b)
+			assert.NoError(t, err)
+			assert.Equal(t, len(b), n)
+			assert.Equal(t, tc.vla, parsed)
+		})
+	}
+}
+
+func TestVLAMarshalToReusedBuffer(t *testing.T) {
+	vla := VLA{
+		RTPStreamCount: 2,
+		ActiveSpatialLayer: []SpatialLayer{
+			{RTPStreamID: 0, SpatialID: 0, TargetBitrates: []int{100}},
+			{RTPStreamID: 1, SpatialID: 1, TargetBitrates: []int{200}},
+		},
+	}
+	expected, err := vla.Marshal()
+	assert.NoError(t, err)
+
+	buf := make([]byte, len(expected))
+	for i := range buf {
+		buf[i] = 0xff
+	}
+	n, err := vla.MarshalTo(buf)
+	assert.NoError(t, err)
+	assert.Equal(t, expected, buf[:n])
+}
